@@ -11,26 +11,35 @@ namespace ps2x
     struct HostSettings
     {
         int windowWidth = 1280;
-        int windowHeight = 960;
+        int windowHeight = 720; // 16:9, like the default aspect
         bool fullscreen = false;   // full screen on the current monitor (borderless window on Windows and macOS)
         // Linux window system: "auto" (Wayland when the session has one, else X11), "wayland" or "x11".
         std::string displayServer = "auto";
         bool vsync = true;         // presentation waits for the monitor refresh
         int fpsLimit = 0;          // presentation loop limit, 0 = none (monitor refresh with vsync)
-        std::string aspect = "4:3"; // 4:3, 16:9 (in-game widescreen) or stretch
+        std::string aspect = "16:9"; // 16:9 (in-game widescreen), 4:3 or stretch
         bool smoothScaling = true; // bilinear filtering when the image is enlarged
         int superSampling = 4;     // paraLLEl-GS SSAA: 1, 2, 4, 8 or 16
         bool progressiveScan = true; // whole frames instead of interlaced fields (no line combing)
         bool highResolution = true;  // 2x the PS2 resolution from 4 or 8 samples a pixel, 4x from 16
+        // Lower the resolution while the GPU cannot keep up (runtime/adaptive_resolution.h). Off for
+        // settings files written before it existed; the runner turns it on for a new file.
+        bool adaptiveResolution = false;
         bool fxaa = false;           // FXAA on the frame before it is scaled to the window
-        bool hudSmoothing = true;    // bilinear HUD and menu art interpolated per sample at 2x and 4x (no menu row)
+        bool hudSmoothing = true;    // the HUD's bilinear art interpolated per sample at 2x and 4x (no menu row)
+        int carLights = 100;         // brightness of the cars' light glows in percent: 100 (original), 150 or 200
         bool gsThread = true;        // VIF1, VU1 and GS submission on a second thread
         bool fastLoading = true;     // run faster than real time while the game is silent and idle
+        bool videoSkip = true;       // holding Start skips any video (runtime/video_skip.h)
         bool keepSpeed = true;       // COP0 Count runs: the game steps more when frames come late
         bool skipIntro = false;      // Burnout: leave out the logos and the intro movie at start-up
         float stickDeadzone = 0.12f;
         bool vibration = true;       // the game's pad vibration on the host gamepad
         std::string gamepadMappings; // extra SDL_GameControllerDB mappings file
+        // The game's button symbols: auto (the last device used), playstation, xbox or keyboard.
+        std::string buttonPrompts = "auto";
+        // The console's system language, which a game reads at boot: english, french, german, spanish or italian.
+        std::string language = "english";
         int volume = 100;            // sound volume in percent
         // "60" or "50": the answer to the game's boot question. 61 to 500 answers 60
         // and runs the game that many frames a second (Burnout: src/burnout_frame_rate.cpp).

@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gif_packet_filter.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/transfer_buffers.h"
@@ -16,6 +17,7 @@
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+    std::atomic<ps2x::GifPacketFilter> g_gifPacketFilter{nullptr};
 
     void tracePresentation(const GSPresentationRequest &request, const PresentationFrame &frame)
     {
@@ -173,6 +175,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 void GS::reset()
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2x::resetGifPacketFilter();
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
     m_primRegister = {};
@@ -216,6 +219,7 @@ void GS::reset()
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
         m_hostPresentationFrame.clear();
+        m_hostPresentationView.reset();
         m_hostPresentationWidth = 0u;
         m_hostPresentationHeight = 0u;
         m_hostPresentationDisplayFbp = 0u;
@@ -591,6 +595,7 @@ void GS::latchHostPresentationFrame(const GSPresentationRequest &request)
         {
             std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
             m_hostPresentationFrame.clear();
+            m_hostPresentationView.reset();
             m_hasHostPresentationFrame = false;
             m_hostPresentationWidth = m_hostPresentationHeight = 0u;
             return;
@@ -626,6 +631,7 @@ void GS::latchHostPresentationFrame(const GSPresentationRequest &request)
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
         m_hostPresentationFrame.swap(frame.pixels);
+        m_hostPresentationView.swap(frame.view);
         m_hostPresentationWidth = width;
         m_hostPresentationHeight = height;
         m_hostPresentationDisplayFbp = displayFbp;
@@ -648,10 +654,13 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outHeight,
                                           uint32_t *outDisplayFbp,
                                           uint32_t *outSourceFbp,
-                                          bool *outUsedPreferred) const
+                                          bool *outUsedPreferred,
+                                          std::shared_ptr<const uint8_t> *outView) const
 {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
-    if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty())
+    if (outView)
+        outView->reset();
+    if (!m_hasHostPresentationFrame || (m_hostPresentationFrame.empty() && !m_hostPresentationView))
     {
         outPixels.clear();
         outWidth = 0u;
@@ -673,6 +682,22 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
         *outSourceFbp = m_hostPresentationSourceFbp;
     if (outUsedPreferred)
         *outUsedPreferred = m_hostPresentationUsedPreferred;
+
+    if (m_hostPresentationView)
+    {
+        // Packed rows that stay unchanged while held: the caller may take them instead of a copy.
+        if (outView)
+        {
+            *outView = m_hostPresentationView;
+            outPixels.clear();
+        }
+        else
+        {
+            const uint8_t *pixels = m_hostPresentationView.get();
+            outPixels.assign(pixels, pixels + static_cast<size_t>(outWidth) * outHeight * 4u);
+        }
+        return true;
+    }
 
     const size_t packedRowBytes = static_cast<size_t>(outWidth) * 4u;
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
@@ -714,11 +739,25 @@ bool GS::usesRawCommands() const
     return m_backend && m_backend->UsesRawCommands();
 }
 
+void ps2x::setGifPacketFilter(GifPacketFilter filter)
+{
+    g_gifPacketFilter = filter;
+}
+
+void ps2x::resetGifPacketFilter()
+{
+    uint32_t size = 0;
+    if (const GifPacketFilter filter = g_gifPacketFilter.load())
+        filter(0, nullptr, size);
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes, uint32_t path)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    if (const ps2x::GifPacketFilter filter = g_gifPacketFilter.load())
+        data = filter(path, data, sizeBytes);
     if (m_backend->UsesRawCommands())
     {
         m_backend->ProcessGIF(path, data, sizeBytes & ~15u);

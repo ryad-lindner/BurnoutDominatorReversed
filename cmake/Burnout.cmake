@@ -18,9 +18,11 @@ if(BDR_BUILD_GAME)
     list(FILTER BDR_RUNNER_SOURCES EXCLUDE REGEX "(^|/)src/runner/register_functions\\.cpp$")
     set_property(TARGET ps2EntryRunner PROPERTY SOURCES "${BDR_RUNNER_SOURCES}")
     set(BDR_PROJECT_SOURCES
+        "${PROJECT_SOURCE_DIR}/src/burnout_button_prompts.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_frame_rate.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_main.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_pages.cpp"
+        "${PROJECT_SOURCE_DIR}/src/burnout_menu_art.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_overrides.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_profile.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_texts.cpp")
@@ -36,6 +38,12 @@ if(BDR_BUILD_GAME)
             "${BDR_GENERATED_DIR}/ps2_recompiled_stubs.h")
     endif()
     set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME burnout_dominator)
+    if(WIN32)
+        # The icon of the executable and, through the "GLFW_ICON" resource that GLFW looks for, of its window.
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/burnout_icon.rc"
+             CONTENT "GLFW_ICON ICON \"${PROJECT_SOURCE_DIR}/src/burnout.ico\"\n")
+        target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/burnout_icon.rc")
+    endif()
     # Unity builds amortize heavy R5900 headers across generated functions.
     set_target_properties(ps2EntryRunner PROPERTIES UNITY_BUILD_BATCH_SIZE "${BDR_UNITY_BATCH_SIZE}")
     if(MSVC)
@@ -68,7 +76,9 @@ endif()
 if(TARGET ps2_runtime AND TARGET ps2_test_function_table)
     add_executable(burnout_overrides_tests
         "${PROJECT_SOURCE_DIR}/tests/native/burnout_overrides_tests.cpp"
+        "${PROJECT_SOURCE_DIR}/src/burnout_button_prompts.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_frame_rate.cpp"
+        "${PROJECT_SOURCE_DIR}/src/burnout_menu_art.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_overrides.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_pages.cpp"
         "${PROJECT_SOURCE_DIR}/src/burnout_texts.cpp"
@@ -87,5 +97,18 @@ if(TARGET ps2_runtime AND TARGET ps2_test_function_table)
     include("${PROJECT_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
     if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
         EnableFastReleaseMode(burnout_overrides_tests)
+    endif()
+
+    # Native VU1 programs against the microcode, on recorded program starts (BDR_VU_NATIVE_CAPTURES).
+    add_executable(vu1_native_tests
+        "${PROJECT_SOURCE_DIR}/tests/native/vu1_native_tests.cpp"
+        $<TARGET_OBJECTS:ps2_test_function_table>)
+    target_include_directories(vu1_native_tests PRIVATE "${PROJECT_SOURCE_DIR}/ps2xRuntime/include")
+    target_link_libraries(vu1_native_tests PRIVATE ps2_runtime)
+    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+        ps2x_stage_ffmpeg_runtime_dlls(vu1_native_tests)
+    endif()
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+        EnableFastReleaseMode(vu1_native_tests)
     endif()
 endif()

@@ -2,9 +2,14 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "Kernel/Stubs/MemoryCard.h"
+#include "runtime/adaptive_resolution.h"
+#include "runtime/disc_read_ahead.h"
+#include "runtime/car_lights.h"
 #include "runtime/host_settings.h"
 #include "runtime/host_audio.h"
 #include "runtime/host_window.h"
+#include "runtime/video_skip.h"
 
 #include <filesystem>
 #include <fstream>
@@ -14,6 +19,7 @@
 #include <cstring>
 #include <chrono>
 #include <cmath>
+#include <thread>
 
 using namespace ps2_syscalls;
 
@@ -172,6 +178,47 @@ void register_ps2_runtime_io_tests()
 {
     MiniTest::Case("PS2RuntimeIO", [](TestCase &tc)
     {
+        tc.Run("disc read ahead serves the bytes that follow each read, unchanged", [](TestCase &t)
+        {
+            const std::filesystem::path file = std::filesystem::temp_directory_path() / "ps2x_read_ahead_test.bin";
+            std::vector<uint8_t> bytes(3u * 1024u * 1024u + 1000u);
+            for (size_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13);
+            {
+                std::ofstream out(file, std::ios::binary);
+                out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+            {
+                ps2x::DiscReadAhead ahead(file, bytes.size());
+                t.IsTrue(ahead.valid(), "the file opens");
+                // A stream read 32 KiB at a time, as the game reads its music: every read after the
+                // first finds its bytes read ahead.
+                std::vector<uint8_t> buffer(32u * 1024u);
+                bool same = true;
+                uint32_t reads = 0;
+                for (uint64_t offset = 1024u * 1024u + 4096u; offset + buffer.size() <= bytes.size(); offset += buffer.size(), ++reads)
+                {
+                    if (!ahead.read(offset, buffer.data(), buffer.size()))
+                        std::memcpy(buffer.data(), bytes.data() + offset, buffer.size());
+                    same = same && std::memcmp(buffer.data(), bytes.data() + offset, buffer.size()) == 0;
+                    ahead.readAfter(offset, buffer.size());
+                }
+                t.IsTrue(same, "the bytes are the file's");
+                t.Equals(ahead.reads(), static_cast<uint64_t>(reads), "every read is counted");
+                t.Equals(ahead.hits(), static_cast<uint64_t>(reads - 1u), "only the first read misses");
+
+                // The end of the file, then bytes past it and bytes never read ahead.
+                const size_t tail = 1000u;
+                ahead.readAfter(bytes.size() - tail - 100u, 100u);
+                t.IsTrue(ahead.read(bytes.size() - tail, buffer.data(), tail) &&
+                             std::memcmp(buffer.data(), bytes.data() + bytes.size() - tail, tail) == 0,
+                         "the last bytes are read ahead");
+                t.IsFalse(ahead.read(bytes.size() - 10u, buffer.data(), 20u), "nothing past the end");
+                t.IsFalse(ahead.read(0u, buffer.data(), 100u), "bytes never queued are left to the caller");
+            }
+            std::filesystem::remove(file);
+        });
+
         tc.Run("ROM0 ROMVER is exposed as the 14-byte firmware pseudo-file", [](TestCase &t)
         {
             TestContext test;
@@ -591,6 +638,44 @@ void register_ps2_runtime_io_tests()
             t.Equals(syncMc(test.rdram, &cmd), 0, "sceMcClose should succeed");
         });
 
+        tc.Run("memoryCardActivity counts card changes and files open for writing", [](TestCase &t)
+        {
+            TestContext test;
+            clearContext(test.ctx);
+            ps2_stubs::sceMcInit(test.rdram.data(), &test.ctx, nullptr);
+
+            const uint32_t fileAddr = GUEST_STRING_AREA_START + 0x700;
+            const uint32_t writeBufAddr = GUEST_BUFFER_AREA_START + 0x800;
+            const std::string payload = "save";
+            writeGuestString(test.rdram.data(), fileAddr, "/activity.bin");
+            std::memcpy(test.rdram.data() + writeBufAddr, payload.data(), payload.size());
+            const ps2_stubs::MemoryCardActivity before = ps2_stubs::memoryCardActivity();
+            t.IsTrue(!before.writing, "no file is open for writing");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 6, fileAddr);
+            setRegU32(test.ctx, 7, PS2_FIO_WRITE_CREATE_TRUNC);
+            ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+            int32_t cmd = 0;
+            const int32_t fd = syncMc(test.rdram, &cmd);
+            t.IsTrue(fd >= 0, "sceMcOpen should succeed");
+            t.IsTrue(ps2_stubs::memoryCardActivity().writing, "a file open for writing counts");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            setRegU32(test.ctx, 5, writeBufAddr);
+            setRegU32(test.ctx, 6, static_cast<uint32_t>(payload.size()));
+            ps2_stubs::sceMcWrite(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), static_cast<int32_t>(payload.size()), "sceMcWrite should write");
+            t.IsTrue(ps2_stubs::memoryCardActivity().changes > before.changes, "a write changes the card");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "sceMcClose should succeed");
+            t.IsTrue(!ps2_stubs::memoryCardActivity().writing, "a closed file no longer counts");
+        });
+
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)
         {
             TestContext test;
@@ -749,16 +834,22 @@ void register_ps2_runtime_io_tests()
             settings.highResolution = false;
             settings.fxaa = true;
             settings.hudSmoothing = false;
+            settings.carLights = 150;
+            settings.adaptiveResolution = true;
             settings.keepSpeed = false;
             settings.skipIntro = true;
-            settings.aspect = "16:9";
+            settings.videoSkip = false;
+            settings.aspect = "4:3";
             settings.volume = 40;
             settings.refreshRate = "144";
             settings.displayServer = "wayland";
+            settings.buttonPrompts = "xbox";
+            settings.language = "italian";
             settings.keys[4] = {ps2x::kMouseInput, 'J', ps2x::kMouseWheelDown};
             settings.keys[12] = {0, 0, 0};
             t.IsTrue(ps2x::writeHostSettings(path), "defaults are written");
             settings = ps2x::HostSettings{};
+            t.Equals(settings.aspect, std::string("16:9"), "a new settings file is 16:9");
             std::string errors;
             t.IsTrue(ps2x::loadHostSettings(path, errors), "the written file loads");
             t.Equals(errors, std::string(), "the written file has no bad line");
@@ -766,12 +857,17 @@ void register_ps2_runtime_io_tests()
             t.IsTrue(!settings.highResolution, "high_resolution round-trips");
             t.IsTrue(settings.fxaa, "fxaa round-trips");
             t.IsTrue(!settings.hudSmoothing, "hud_smoothing round-trips");
+            t.Equals(settings.carLights, 150, "car_lights round-trips");
+            t.IsTrue(settings.adaptiveResolution, "adaptive_resolution round-trips");
             t.IsTrue(!settings.keepSpeed, "keep_speed round-trips");
             t.IsTrue(settings.skipIntro && !ps2x::HostSettings{}.skipIntro, "skip_intro round-trips and is off by default");
-            t.Equals(settings.aspect, std::string("16:9"), "aspect round-trips");
+            t.IsTrue(!settings.videoSkip, "video_skip round-trips");
+            t.Equals(settings.aspect, std::string("4:3"), "aspect round-trips");
             t.Equals(settings.volume, 40, "volume round-trips");
             t.Equals(settings.refreshRate, std::string("144"), "a frame rate above 60 round-trips");
             t.Equals(settings.displayServer, std::string("wayland"), "display_server round-trips");
+            t.Equals(settings.buttonPrompts, std::string("xbox"), "button_prompts round-trips");
+            t.Equals(settings.language, std::string("italian"), "language round-trips");
             t.Equals(settings.keys[4][0], ps2x::kMouseInput, "a mouse button binding round-trips");
             t.Equals(settings.keys[4][1], int('J'), "a key binding round-trips");
             t.Equals(settings.keys[4][2], ps2x::kMouseWheelDown, "a wheel binding round-trips");
@@ -780,7 +876,8 @@ void register_ps2_runtime_io_tests()
             {
                 std::ofstream file(path);
                 file << "window_width = 2560  # QHD\nsuper_sampling = 3\nunknown = 1\nfullscreen = yes\n"
-                        "key_l1 = F2 mouse_right\nkey_r1 = NOPE\nrefresh_rate = 501\nrefresh_rate = ask\ndisplay_server = tty\n";
+                        "key_l1 = F2 mouse_right\nkey_r1 = NOPE\nrefresh_rate = 501\nrefresh_rate = ask\ndisplay_server = tty\n"
+                        "button_prompts = keyboard\nbutton_prompts = gamecube\n";
             }
             errors.clear();
             t.IsTrue(ps2x::loadHostSettings(path, errors), "the edited file loads");
@@ -796,6 +893,8 @@ void register_ps2_runtime_io_tests()
                      "ask, no longer offered, is reported and ignored");
             t.IsTrue(errors.find(":9:") != std::string::npos && settings.displayServer == "wayland",
                      "an unknown display_server is reported and ignored");
+            t.IsTrue(errors.find(":11:") != std::string::npos && settings.buttonPrompts == "keyboard",
+                     "an unknown button_prompts device is reported and ignored");
             t.IsTrue(errors.find(":2:") != std::string::npos && errors.find(":3:") != std::string::npos,
                      "bad and unknown lines are reported");
             std::filesystem::remove(path);
@@ -819,6 +918,91 @@ void register_ps2_runtime_io_tests()
                      "a forced Wayland without a Wayland display counts as auto");
             t.Equals(pickDisplayServer("x11", false, false, true), DisplayServer::Wayland,
                      "a forced X11 without an X11 display counts as auto");
+        });
+
+        tc.Run("adaptive resolution steps down while the GPU is busy and back up once it has room", [](TestCase &t)
+        {
+            ps2x::AdaptiveResolution a;
+            a.update(0.95, 1.0, 0);
+            t.Equals(a.update(0.95, 1.0, 0), 0, "at the PS2's resolution there is no step down");
+            a.update(0.5, 1.0, 2);
+            t.Equals(a.update(0.95, 1.0, 2), 0, "one busy second is not enough");
+            t.Equals(a.update(0.5, 1.0, 2), 0, "a quiet second starts the count again");
+            t.Equals(a.update(0.95, 1.0, 2), 0, "busy again: one second");
+            t.Equals(a.update(0.95, 1.0, 2), 1, "two busy seconds in a row: one step down");
+            t.Equals(a.update(0.99, 1.0, 2), 1, "the next step needs two more busy seconds");
+            t.Equals(a.update(0.99, 1.0, 2), 2, "the second step down");
+            t.Equals(a.update(0.99, 1.0, 2), 2, "no step below the last");
+            int seconds = 0;
+            while (a.step() == 2 && seconds < 200)
+                a.update(0.3, 1.0, 2), ++seconds; // 2.5 x 0.3 = 0.75: the step above would be too busy
+            t.Equals(a.step(), 2, "no step up while the step above would be too busy");
+            seconds = 0;
+            while (a.step() == 2 && seconds < 200)
+                a.update(0.2, 1.0, 2), ++seconds;
+            t.IsTrue(a.step() == 1 && seconds >= 8 && seconds <= 70, "a step up after the wait and eight quiet seconds");
+            a.update(0.95, 1.0, 2);
+            a.update(0.95, 1.0, 2);
+            t.Equals(a.step(), 2, "too busy again: back down");
+            seconds = 0;
+            while (a.step() == 2 && seconds < 2000)
+                a.update(0.1, 1.0, 2), ++seconds;
+            t.IsTrue(seconds >= 120, "each step down doubles the wait before the next step up");
+            t.Equals(a.update(0.1, 1.0, 0), 0, "fewer steps (a lower choice of the player) clamp the step");
+            t.Equals(a.update(0.95, 0.0, 2), 0, "an empty window changes nothing");
+        });
+
+        tc.Run("car_lights scales the colour of the noted car light glows only", [](TestCase &t)
+        {
+            // Two entries as the car light code writes them (400.0 and 0.5 in words 3 and 5),
+            // the first one noted, at VU1 qword 0x3F0; the second differs by its position.
+            std::vector<uint8_t> vu1(0x4000, 0);
+            const float light[16] = {10.0f, 2.0f, -3.0f, 400.0f, 4.5f, 0.5f, 0, 0, 40.0f, 20.0f, 96.0f, 0, 0.25f};
+            std::memcpy(vu1.data() + 0x3F0 * 16, light, sizeof(light));
+            std::memcpy(vu1.data() + 0x3F4 * 16, light, sizeof(light));
+            vu1[0x3F4 * 16] ^= 1;
+            ps2x::noteCarLight(vu1.data() + 0x3F0 * 16);
+            const std::vector<uint8_t> before = vu1;
+            ps2x::HostSettings &settings = ps2x::hostSettings();
+            const int saved = settings.carLights;
+
+            settings.carLights = 100;
+            ps2x::brightenCarLights(vu1.data(), 0x3F0, 8);
+            t.IsTrue(vu1 == before, "100 changes nothing");
+
+            settings.carLights = 200;
+            ps2x::brightenCarLights(vu1.data(), 0x3F0, 8);
+            float out[16];
+            std::memcpy(out, vu1.data() + 0x3F0 * 16, sizeof(out));
+            t.IsTrue(out[8] == 80.0f && out[9] == 40.0f && out[10] == 192.0f, "the noted entry's colour doubles");
+            std::memcpy(vu1.data() + 0x3F0 * 16 + 32, light + 8, 12);
+            t.IsTrue(vu1 == before, "every other word stays, the other entry too");
+            settings.carLights = saved;
+        });
+
+        tc.Run("holding Start skips videos until it is released", [](TestCase &t)
+        {
+            static bool playing = true;
+            const uint8_t rdram[4] = {};
+            ps2x::setVideoCheck([](const uint8_t *) { return playing; });
+            ps2x::updateVideoSkip(rdram);
+            t.IsTrue(!ps2x::holdToSkipVideo(true) && !ps2x::videoSkipping(), "a video plays: the game sees Start pressed");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            t.IsTrue(ps2x::holdToSkipVideo(true) && ps2x::videoSkipping(), "after a second the skip starts and hides Start");
+            playing = false;
+            ps2x::updateVideoSkip(rdram);
+            t.IsTrue(ps2x::holdToSkipVideo(true) && ps2x::videoSkipping(), "after the video both last while Start is held");
+            playing = true;
+            ps2x::updateVideoSkip(rdram);
+            t.IsTrue(ps2x::holdToSkipVideo(true) && ps2x::videoSkipping(), "the next video is skipped without a new hold");
+            t.IsTrue(!ps2x::holdToSkipVideo(false) && !ps2x::videoSkipping(), "a release reaches the game and ends the skip");
+            t.IsTrue(!ps2x::holdToSkipVideo(true), "a new press reaches the game");
+            playing = false;
+            ps2x::updateVideoSkip(rdram);
+            t.IsTrue(!ps2x::holdToSkipVideo(false) && !ps2x::holdToSkipVideo(true) && !ps2x::videoSkipping(),
+                     "without a video Start reaches the game");
+            ps2x::setVideoCheck(nullptr);
+            ps2x::updateVideoSkip(rdram);
         });
 
         tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)

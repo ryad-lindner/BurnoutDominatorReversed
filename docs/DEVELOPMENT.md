@@ -1,6 +1,6 @@
 # Development
 
-`tools/install.py` chains the steps below. Running them by hand is useful when working on the recompiler, the runtime or the game integration. Requirements: Python 3.11+, CMake 3.21+, a C++20 compiler (MSVC x64 with the Windows SDK on Windows). The tools install no global configuration.
+`tools/install.py` chains the steps below. Running them by hand is useful when working on the recompiler, the runtime or the game integration. Requirements: Python 3.11+, CMake 3.21+, a C++20 compiler (MSVC x64 with the Windows SDK on Windows). The tools install no global configuration. On Windows without Visual Studio, `tools/install.py --download-compiler` puts Microsoft's compiler and the Windows SDK pieces the build needs (from the Visual Studio channel manifest, [tools/portable_toolchain.py](../tools/portable_toolchain.py)), CMake and Ninja in `<work>/toolchain` and builds with the Ninja generator; it sets the compiler's environment (`PATH`, `INCLUDE`, `LIB`) for each step, so run the steps below through `install.py` then.
 
 ## Work directory
 
@@ -63,7 +63,7 @@ Save states hold the whole machine (EE, VU, GS VRAM, IOP, SPU2 and the runtime's
 
 Exit codes: `124` = time limit reached (an observation, not a pass), `3` = missing guest function, `1` = failure. More diagnostics are driven by environment variables (`BDR_STATUS_DETAIL`, `BDR_TRACE_SIF`, `BDR_TRACE_IPU`, `BDR_PROFILE`…), listed in [BOOT.md §10](BOOT.md#10-observation-tools).
 
-Editing `ps2xRuntime/include/ps2_runtime.h` (or another header included by the generated code) rebuilds the ~51,000 generated files; prefer changes in `.cpp` files or in `src/`.
+Editing `ps2xRuntime/include/ps2_runtime.h` (or another header included by the generated code) rebuilds the ~13,500 generated files; prefer changes in `.cpp` files or in `src/`.
 
 ## Compiled VU microprograms
 
@@ -75,7 +75,7 @@ The VU0 and VU1 microprograms the game uploads are game code too. A run with `--
 python -m unittest discover -s tests/python
 ```
 
-Native test programs are built by `project.py build`: `ps2x_tests` (run it from the repository root), `ps2_iop_emulator_tests`, `ps2_iop_import_tests`, `ps2_iop_compatibility_tests`, `ps2_iop_import_version_tests`, `ps2_iso9660_tests`, `ps2_spu2_tests` and `burnout_overrides_tests`. CI ([`.github/workflows/build.yml`](../.github/workflows/build.yml)) runs them with GCC, Clang and MSVC, and on Linux also builds the runtime with the paraLLEl-GS backend.
+Native test programs are built by `project.py build`: `ps2x_tests` (run it from the repository root), `ps2_iop_emulator_tests`, `ps2_iop_import_tests`, `ps2_iop_compatibility_tests`, `ps2_iop_import_version_tests`, `ps2_iso9660_tests`, `ps2_spu2_tests`, `burnout_overrides_tests` and `vu1_native_tests` (native VU1 programs against recorded starts, `BDR_VU_NATIVE_CAPTURES`; without it, nothing to compare). CI ([`.github/workflows/build.yml`](../.github/workflows/build.yml)) runs them with GCC, Clang and MSVC, and on Linux also builds the runtime with the paraLLEl-GS backend.
 
 ## Working without the disc on the build machine
 

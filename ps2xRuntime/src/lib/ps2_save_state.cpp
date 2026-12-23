@@ -5,6 +5,7 @@
 #include "runtime/ee_count.h"
 #include "runtime/vblank_rate.h"
 #include "runtime/gs_worker.h"
+#include "runtime/gs/gif_packet_filter.h"
 #include "runtime/ps2_ipu.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/state_archive.h"
@@ -25,7 +26,8 @@ namespace ps2_stubs
 namespace
 {
     constexpr char kStateMagic[8] = {'B', 'D', 'R', 'S', 'T', 'A', 'T', 'E'};
-    constexpr uint32_t kStateVersion = 4u; // 4: the VBlank rate of a game run faster than the console
+    constexpr uint32_t kStateVersion = 6u; // 4: the VBlank rate of a game run faster than the console; 5: SPU2 reverb;
+                                           // 6: the gp of SIF command handlers
 
     void serializePendingTransfers(ps2x::StateArchive &archive, std::vector<PS2Memory::PendingTransfer> &transfers)
     {
@@ -85,7 +87,15 @@ void PS2Memory::serialize(ps2x::StateArchive &archive)
     archive.raw(m_vu1Code, PS2_VU1_CODE_SIZE);
     archive.raw(m_vu1Data, PS2_VU1_DATA_SIZE);
     archive.value(m_seenGifCopy);
-    archive.podMap(m_ioRegisters);
+    {
+        // Stored as the map the registers used to be, so earlier states load.
+        std::unordered_map<uint32_t, uint32_t> registers;
+        if (!archive.loading())
+            registers = m_ioRegisters.toMap();
+        archive.podMap(registers);
+        if (archive.loading())
+            m_ioRegisters.assign(registers);
+    }
     // GSRegisters holds two lock-free atomics; their bytes are their values.
     archive.raw(&gs_regs, sizeof(gs_regs));
     archive.value(vif0_regs);
@@ -200,6 +210,8 @@ void GS::serialize(ps2x::StateArchive &archive)
     if (!m_backend)
         throw std::runtime_error("save states need a GS backend");
     m_backend->SerializeState(archive);
+    if (archive.loading())
+        ps2x::resetGifPacketFilter();
 }
 
 void GifArbiter::serialize(ps2x::StateArchive &archive)

@@ -19,7 +19,7 @@ enum class Page {
 Page classifyPage(const uint8_t* name, size_t room);
 
 // SU_Movie (logos) and SU_Movie2 (intro movie): the pages skip_intro leaves out. SU_Intro is kept:
-// it starts the start screen's music and background stream (E023 in docs/FINDINGS.md).
+// it starts the start screen's music and background stream (E031 in docs/FINDINGS.md).
 inline bool isSkippedPage(Page page) { return page == Page::Movie || page == Page::Movie2; }
 
 // skip_intro over a run. The go-to-page then gets "SU_Intro" in place of SU_Movie or SU_Movie2,

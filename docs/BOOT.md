@@ -118,7 +118,7 @@ During runs 1 and 2, the VBlank counter advances by 60 per second: the game has 
 - ATTR: 0x8000 enables the core, 0x40 the IRQs, bits 5:4 select the transfer (1 PIO write, 2 DMA write, 3 DMA read). STATX is 0 when idle, 0x400 during a transfer and 0x80 once finished as long as the transfer mode stays active. libsd (run physically) waits for `(STATX & 0x7FF) == 0`: a STATX forced to 0x80 when idle blocked `sceSdInit`.
 - SPU DMA: channel 4 (core 0, CHCR 0x1F8010C8, IRQ 0x24) and channel 8 (core 1, CHCR 0x1F801508, IRQ 0x28); CHCR 0x01000201 = start RAM → SPU, BCR = (blocks << 16) | 16 words. An address IRQ (IRQA reached by a voice or a transfer) raises IOP IRQ 9 and SPDIF_IRQINFO.
 - Clock: at every sample (48 kHz), an enabled core writes the mixer output buffers to SPU2 RAM (voice 1, voice 3, left and right mix, 0x200 halfwords each; for core 0, halfwords 0x400 to 0x5FF receive voice 1) and tests IRQA on both cores. RWA places IRQA in one of these buffers (halfwords 0x400 then 0x500) to receive an IRQ every 256 samples: that is its engine's clock, without which opening a stream never finishes.
-- Limits: no reverb, noise, pitch modulation, ADMA or volume sweeps; linear interpolation; no output to the host's sound card.
+- Limits: no noise, pitch modulation or ADMA streaming, which Burnout does not use. Reverb, volume sweeps, the hardware's Gaussian interpolation and the host output are modelled (CHANGES.md).
 
 **RWA protocol** (SIF commands, see also SDK_FUNCTIONS.md).
 
@@ -152,7 +152,7 @@ Environment variables, to set before `python tools/project.py run …` (all off 
 | `BDR_TRACE_IOPCALLS`, `BDR_TRACE_IOPHW`, `PS2X_IOP_TRACE_SPU`, `BDR_TRACE_GS` | calls of selected IOP functions, IOP hardware writes, SPU2, GS |
 | `BDR_TRACE_KERNEL=1` | `SetSyscall` (number, handler, recompiled code or not), `SetAlarm`, `CancelAlarm` and alarm expiry |
 | `BDR_TRACE_IPU=1` | IPU commands and DMA starts (§13) |
-| `BDR_EE_CYCLE_SCALE=P` | charges P% of the EE cycles reported by the generated code (default 100). The recompiler charges 32 cycles per backward branch and 8 per call, whatever the work done; this knob tests whether that count slows the game |
+| `BDR_EE_CYCLE_SCALE=P` | charges P% of the EE cycles reported by the generated code (default 100 at 50 and 60 VBlanks a second, 60 / rate above: FINDINGS E023). The recompiler charges 32 cycles per backward branch and 8 per call, whatever the work done; this knob tests whether that count slows the game |
 | `BDR_GS_THREADS=N` | GS rasterization threads (default: half the cores, at most 8); `1` draws immediately on the game thread, for comparisons |
 | `BDR_TRACE_SIO2=1` | SIO2 commands (port, bytes sent and received); identical consecutive pad polls are skipped (§14) |
 | `BDR_PAD_SCRIPT=cross@1300-1310,start@2000-2004` | holds controller buttons on port 1 between two VSync ticks (headless runs) |
@@ -169,6 +169,8 @@ Environment variables, to set before `python tools/project.py run …` (all off 
 | `BDR_PGS_REPLAY=file` | in `ps2x_tests`: replays a recording into the CPU rasterizer and paraLLEl-GS and lists, at each presentation, the 8 KiB pages that differ; `BDR_PGS_REPLAY_FIRST=N` stops at the first record leaving more than N differing bytes (with `BDR_PGS_REPLAY_DUMPFB=fbp,fbw,psm`, both buffers go to `replay_divergence.ppm`); `BDR_PGS_REPLAY_DUMP=dir` writes the displayed buffer of both sides for the first 16 presentations |
 | `BDR_PGS_VRAM_PPM=dir` | paraLLEl-GS: at each presentation, the DISPFB1 buffer as read back from its VRAM |
 | `BDR_PGS_TRACE=1` | paraLLEl-GS: prints the display registers at each presentation and the transfer registers of each local-to-host readback |
+| `BDR_PGS_RENDER_THREAD=0` | paraLLEl-GS records and submits its GPU work on the GS submission thread, as it did before it had a render thread of its own (`GsRender`), to compare the two |
+| `BDR_PGS_COPY_PREPARE=1` | paraLLEl-GS runs the prepare pass of every batch of VRAM copies, as upstream does, also when no two copies of the batch can write the same word |
 | `BDR_PGS_RECORD_FROM=N`, `BDR_PGS_RECORD_VSYNCS=M` | with `BDR_PGS_RECORD`: records only VSync ticks N to N+M, starting with the VRAM of tick N |
 | `BDR_TRACE_DMA_CHAIN=N` | prints the tags (address, id, QWC, ADDR) of up to N DMA chains whose data exceeds 512 KiB |
 | `BDR_TRACE_DMA_KICKS=first,count` | every GIF, VIF0 and VIF1 DMA start of VSync ticks first..first+count, with the bytes it queued, what each channel still has queued and the PATH3 mask |
@@ -182,7 +184,7 @@ Environment variables, to set before `python tools/project.py run …` (all off 
 | `BDR_PROFILE_SECONDS=N` | with `BDR_PROFILE=1`: after N seconds of sampling, prints the report and the sampled thread's call stack, even if that thread never returns (hangs) |
 | `BDR_GS_STATS=1` | once a second: primitives queued to the GS raster workers, barriers inserted because a texture reads pending writes, serial operations, worker launches, drains and the time the game thread waited for them |
 | `BDR_PROFILE_THREAD=name` | with `BDR_PROFILE=1`: samples that thread instead of `GameThread`, e.g. `GSRaster0` for a GS raster worker |
-| `BDR_STOP_AT_VSYNC=from,to` | stops the run at VSync `to` and prints the wall time and the CPU time of `GameThread`, `GsWorker` and `GsSubmit` since VSync `from`, with the VU1 pairs run compiled and interpreted. With `BDR_DETERMINISTIC=1` a replay does the same work every time, so the CPU times compare builds (Windows only for the CPU times) |
+| `BDR_STOP_AT_VSYNC=from,to` | stops the run at VSync `to` and prints the wall time and the CPU time of `GameThread`, `GsWorker`, `GsSubmit` and `GsRender` since VSync `from`, with the VU1 pairs run compiled and interpreted. With `BDR_DETERMINISTIC=1` a replay does the same work every time, so the CPU times compare builds (Windows only for the CPU times) |
 | `BDR_PROFILE=1` | sampler of the guest thread (EE and IOP run on it; GS rasterization too with `BDR_GS_THREADS=1`); prints the most frequent functions at the end of the run. Windows only; needs the PDB, produced by `/DEBUG` (`cmake/Burnout.cmake`) |
 
 With these tools, the profile showed the game ran at 7% of real time because the IOP and the timers were advanced every 8 EE cycles; they now are in batches of 2048 cycles (CHANGES.md).
@@ -272,4 +274,4 @@ Remaining limits: SIO2 DMA and dmacman, memory card on SIO2 (bound at libmc leve
 
 ## 16. skip_intro (October 25, 2026)
 
-A windowed run of October 25, 2026 (started from Steam, `--skip-intro`, `BDR_TRACE_PAGES=1`, `refresh_rate` 120, an existing profile; log `20261025-093450`): DD_Profile_LoadSave, SU_Frequency (the runner's 50/60 Hz skip, redirected: "skipped the intro videos" and "skipped the 50/60 Hz question" once each), SU_Intro, SU_PressStart; the SPU2 shows 2 voices from the start screen on (4 at times), with music and an animated background; left idle, the start screen went to SU_Attract and back without a second redirect, then DD_Profile_LoadSave, SU_MainMenu, World Tour and a race played normally. Details and the static reading of the start-up pages: FINDINGS E023.
+A windowed run of October 25, 2026 (started from Steam, `--skip-intro`, `BDR_TRACE_PAGES=1`, `refresh_rate` 120, an existing profile; log `20261025-093450`): DD_Profile_LoadSave, SU_Frequency (the runner's 50/60 Hz skip, redirected: "skipped the intro videos" and "skipped the 50/60 Hz question" once each), SU_Intro, SU_PressStart; the SPU2 shows 2 voices from the start screen on (4 at times), with music and an animated background; left idle, the start screen went to SU_Attract and back without a second redirect, then DD_Profile_LoadSave, SU_MainMenu, World Tour and a race played normally. Details and the static reading of the start-up pages: FINDINGS E031.

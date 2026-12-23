@@ -35,6 +35,16 @@ namespace
 
 namespace
 {
+    // BDR_DETERMINISTIC=1, as in EeScheduler.cpp: a replay that repeats exactly.
+    bool deterministicReplay()
+    {
+        static const bool enabled = []
+        {
+            const char *text = std::getenv("BDR_DETERMINISTIC");
+            return text && *text && *text != '0';
+        }();
+        return enabled;
+    }
 
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
@@ -476,9 +486,8 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    if (uint32_t *gifStat = m_ioRegisters.find(kGifStat))
+        *gifStat &= ~kGifFqcMask;
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1311,8 +1320,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     {
         if ((address & 0xFF) == 0x00 && (value & 0x100))
         {
-            const auto dctrlIt = m_ioRegisters.find(0x1000E000u);
-            const bool dmacEnabled = (dctrlIt == m_ioRegisters.end()) || ((dctrlIt->second & 0x1u) != 0u);
+            const uint32_t *dctrl = m_ioRegisters.find(0x1000E000u);
+            const bool dmacEnabled = !dctrl || ((*dctrl & 0x1u) != 0u);
             if (!dmacEnabled)
             {
                 return true;
@@ -2378,8 +2387,8 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     if ((chcr & (1u << 7u)) != 0u || ((chcr >> 4u) & 0x3u) != 0u)
         return false;
 
-    const auto dctrlIt = m_ioRegisters.find(D_CTRL);
-    if (dctrlIt != m_ioRegisters.end() && ((dctrlIt->second & 0x1u) == 0u))
+    const uint32_t *dctrl = m_ioRegisters.find(D_CTRL);
+    if (dctrl && ((*dctrl & 0x1u) == 0u))
         return false;
 
     auto resolveContiguous = [&](uint32_t guestAddr, uint32_t bytes, const uint8_t *&out) -> bool
@@ -2571,8 +2580,8 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     if ((chcr & (1u << 7u)) != 0u || ((chcr >> 4u) & 0x3u) != 0u)
         return false;
 
-    const auto dctrlIt = m_ioRegisters.find(D_CTRL);
-    if (dctrlIt != m_ioRegisters.end() && ((dctrlIt->second & 0x1u) == 0u))
+    const uint32_t *dctrl = m_ioRegisters.find(D_CTRL);
+    if (dctrl && ((*dctrl & 0x1u) == 0u))
         return false;
 
     auto resolveContiguous = [&](uint32_t guestAddr, uint32_t bytes, const uint8_t *&out) -> bool
@@ -2684,6 +2693,11 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (address == 0x10003020u) // GIF_STAT
     {
+        // M3P follows VIF1's MSKPATH3, which the GS worker runs. Burnout polls GIF_STAT tens of thousands of
+        // times a frame while it waits for M3P, so in a replay the EE reads it once the worker has run all
+        // it was given: otherwise the EE cycles spent polling, and the game after them, follow the worker's speed.
+        if (m_gsWorker && deterministicReplay())
+            m_gsWorker->sync();
         uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
         const uint32_t mode = m_ioRegisters.count(0x10003010u) ? m_ioRegisters[0x10003010u] : 0u;
         const uint32_t ctrl = m_ioRegisters.count(0x10003000u) ? m_ioRegisters[0x10003000u] : 0u;
@@ -2733,10 +2747,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         }
     }
 
-    auto it = m_ioRegisters.find(address);
-    if (it != m_ioRegisters.end())
+    if (const uint32_t *value = m_ioRegisters.find(address))
     {
-        return it->second;
+        return *value;
     }
 
     return 0;

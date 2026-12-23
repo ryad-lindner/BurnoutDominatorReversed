@@ -572,8 +572,11 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 #define FPU_ADD_S(a, b) ps2_fadd((float)(a), (float)(b))
 #define FPU_SUB_S(a, b) ps2_fsub((float)(a), (float)(b))
 #define FPU_MUL_S(a, b) ps2_fmul((float)(a), (float)(b))
-#define FPU_DIV_S(a, b) ps2_fdiv((float)(a), (float)(b))
-#define FPU_SQRT_S(a) ps2_fsqrt((float)(a))
+#define FPU_DIV_S(a, b) ps2_ee_fdiv((float)(a), (float)(b))
+#define FPU_SQRT_S(a) ps2_ee_fsqrt((float)(a))
+#define FPU_RSQRT_S(a, b) ps2_ee_frsqrt((float)(a), (float)(b))
+#define FPU_MAX_S(a, b) ps2_ee_fmax((float)(a), (float)(b))
+#define FPU_MIN_S(a, b) ps2_ee_fmin((float)(a), (float)(b))
 #define FPU_ABS_S(a) fabsf((float)(a))
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))
@@ -600,11 +603,11 @@ static inline int32_t ps2_cvt_w_s(float value)
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
+#define FPU_C_EQ_S(a, b) ps2_ee_feq((float)(a), (float)(b))
 #define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
+#define FPU_C_OLT_S(a, b) ps2_ee_flt((float)(a), (float)(b))
 #define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
+#define FPU_C_OLE_S(a, b) ps2_ee_fle((float)(a), (float)(b))
 #define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
 #define FPU_C_SF_S(a, b) (0)
 #define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
@@ -703,11 +706,28 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_VSQRT(x) ps2_fsqrt(x)
 #define PS2_VRSQRT(x) ps2_frsqrt(1.0f, x)
 
-#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx])))
-#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx]))
-#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx])))
-#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx]))
+// A GPR's low 32 or 64 bits with a load of that size. Ps2SetGprLow64 writes them with a 64-bit
+// store, and a 128-bit load of a register just written waited for that store to reach the cache
+// (store forwarding cannot serve a load wider than the store).
+#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : Ps2GprLow32(ctx_ptr, reg_idx))
+#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : static_cast<int32_t>(Ps2GprLow32(ctx_ptr, reg_idx)))
+#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : Ps2GprLow64(ctx_ptr, reg_idx))
+#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : static_cast<int64_t>(Ps2GprLow64(ctx_ptr, reg_idx)))
 #define GPR_VEC(ctx_ptr, reg_idx) ((reg_idx == 0) ? _mm_setzero_si128() : ctx_ptr->r[reg_idx])
+
+static inline uint32_t Ps2GprLow32(const R5900Context *ctx, int reg)
+{
+    uint32_t value;
+    std::memcpy(&value, &ctx->r[reg], sizeof(value));
+    return value;
+}
+
+static inline uint64_t Ps2GprLow64(const R5900Context *ctx, int reg)
+{
+    uint64_t value;
+    std::memcpy(&value, &ctx->r[reg], sizeof(value));
+    return value;
+}
 
 // Writes a GPR's low 64 bits and keeps its upper half with a 64-bit store. Merging into the
 // whole register (load, blend, store) made each write wait for the register's previous one.

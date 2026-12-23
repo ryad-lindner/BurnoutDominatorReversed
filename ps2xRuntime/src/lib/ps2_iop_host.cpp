@@ -1,5 +1,7 @@
 #include "ps2_iop_host.h"
 #include "runtime/gamepad_rumble.h"
+#include "runtime/input_device.h"
+#include "runtime/video_skip.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
@@ -329,13 +331,22 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
 
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
     std::vector<ps2x::DiscOverlay> overlays = ps2x::discOverlaysFor(hostPath, paths.cdImage, paths.cdRoot);
+    std::unique_ptr<ps2x::DiscReadAhead> readAhead;
+    if (!paths.cdImage.empty() && std::filesystem::equivalent(hostPath, paths.cdImage, error))
+    {
+        readAhead = std::make_unique<ps2x::DiscReadAhead>(hostPath, size);
+        if (!readAhead->valid())
+        {
+            readAhead.reset();
+        }
+    }
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     uint64_t handle = m_nextHostFileHandle++;
     if (handle == 0u)
     {
         handle = m_nextHostFileHandle++;
     }
-    m_hostFiles.emplace(handle, HostFile{stream, size, std::move(overlays)});
+    m_hostFiles.emplace(handle, HostFile{stream, size, std::move(overlays), std::move(readAhead)});
     return handle;
 }
 
@@ -371,24 +382,36 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
 
-#if defined(_WIN32)
-    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        _fseeki64(it->second.stream, static_cast<int64_t>(offset), SEEK_SET) != 0)
-#else
-    if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
-        fseeko(it->second.stream, static_cast<off_t>(offset), SEEK_SET) != 0)
-#endif
+    ps2x::DiscReadAhead *readAhead = it->second.readAhead.get();
+    if (readAhead && readAhead->read(offset, destination, size))
     {
-        return false;
+        bytesRead = size;
     }
-
-    bytesRead = size == 0u
-                    ? 0u
-                    : std::fread(destination, 1u, size, it->second.stream);
-    if (bytesRead < size && std::ferror(it->second.stream))
+    else
     {
-        std::clearerr(it->second.stream);
-        return false;
+#if defined(_WIN32)
+        if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+            _fseeki64(it->second.stream, static_cast<int64_t>(offset), SEEK_SET) != 0)
+#else
+        if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+            fseeko(it->second.stream, static_cast<off_t>(offset), SEEK_SET) != 0)
+#endif
+        {
+            return false;
+        }
+
+        bytesRead = size == 0u
+                        ? 0u
+                        : std::fread(destination, 1u, size, it->second.stream);
+        if (bytesRead < size && std::ferror(it->second.stream))
+        {
+            std::clearerr(it->second.stream);
+            return false;
+        }
+    }
+    if (readAhead)
+    {
+        readAhead->readAfter(offset, bytesRead);
     }
     ps2x::applyDiscOverlays(it->second.overlays, offset, destination, bytesRead);
     return true;
@@ -397,6 +420,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
 void PS2IopHostAdapter::closeHostFile(uint64_t handle)
 {
     std::FILE *stream = nullptr;
+    std::unique_ptr<ps2x::DiscReadAhead> readAhead; // stopped outside the lock
     {
         std::lock_guard<std::mutex> lock(m_hostFileMutex);
         const auto it = m_hostFiles.find(handle);
@@ -405,6 +429,7 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
             return;
         }
         stream = it->second.stream;
+        readAhead = std::move(it->second.readAhead);
         m_hostFiles.erase(it);
     }
     if (stream)
@@ -418,11 +443,14 @@ namespace
     // BDR_PAD_SCRIPT="cross@1300-1310,start@2000-2004": hold a button on
     // controller port 0 from the first to before the last VSync tick, so a
     // headless run can get past menus. Names follow the DualShock 2 labels.
+    // A "keyboard:", "xbox:" or "playstation:" prefix presses it on that
+    // device, for the button prompts that follow the last device used.
     struct ScriptedPress
     {
         uint16_t mask = 0u;
         uint64_t begin = 0u;
         uint64_t end = 0u;
+        int device = -1;
     };
 
     std::vector<ScriptedPress> parsePadScript(const char *text)
@@ -445,8 +473,18 @@ namespace
                 std::cerr << "[pad] ignored BDR_PAD_SCRIPT entry '" << entry << "'" << std::endl;
                 continue;
             }
-            const std::string name = entry.substr(0, at);
+            std::string name = entry.substr(0, at);
             ScriptedPress press;
+            static constexpr std::pair<const char *, ps2x::InputDevice> kDevices[] = {
+                {"keyboard:", ps2x::InputDevice::Keyboard}, {"xbox:", ps2x::InputDevice::Xbox},
+                {"playstation:", ps2x::InputDevice::PlayStation},
+            };
+            for (const auto &[prefix, device] : kDevices)
+                if (name.rfind(prefix, 0) == 0)
+                {
+                    press.device = static_cast<int>(device);
+                    name.erase(0, std::strlen(prefix));
+                }
             for (const auto &[label, mask] : kButtons)
                 if (name == label)
                     press.mask = mask;
@@ -503,9 +541,15 @@ bool PS2IopHostAdapter::readControllerPad(uint32_t port, ps2x::iop::ControllerPa
             if (tick >= press.begin && tick < press.end)
             {
                 state.buttons = static_cast<uint16_t>(state.buttons & ~press.mask);
+                if (press.device >= 0)
+                    ps2x::noteInputDevice(static_cast<ps2x::InputDevice>(press.device));
             }
         }
     }
+    // Holding Start skips a video; from then on the game sees Start released until it is.
+    constexpr uint16_t kStart = 0x0008u;
+    if (ps2x::holdToSkipVideo((state.buttons & kStart) == 0u))
+        state.buttons |= kStart;
     return true;
 }
 

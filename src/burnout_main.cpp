@@ -1,9 +1,13 @@
 // Project runner: original disc sectors, local saves and bounded diagnostics.
+#include "burnout_button_prompts.h"
 #include "burnout_frame_rate.h"
 #include "burnout_pages.h"
+#include "burnout_menu_art.h"
 #include "burnout_profile.h"
 #include "burnout_texts.h"
 #include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
+#include "runtime/car_lights.h"
 #include "runtime/ee_idle_loops.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/run_marks.h"
@@ -11,6 +15,9 @@
 #include "runtime/ee_unwind.h"
 #include "runtime/host_settings.h"
 #include "runtime/vblank_rate.h"
+#include "runtime/video_skip.h"
+#include "runtime/ps2_vu1_native.h"
+#include "runtime/ps2_vu1_stats.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,6 +37,16 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+// Laptops with two GPUs: run the window's OpenGL on the dedicated one, where Vulkan already runs
+// paraLLEl-GS (Granite picks the discrete GPU), so frames stay on that GPU instead of a CPU copy
+// per frame to the integrated one (NVIDIA Optimus, AMD PowerXpress read these exports).
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
 
 namespace {
 struct Options {
@@ -173,7 +190,7 @@ public:
     }
 
 private:
-    static constexpr std::array<const char*, 3> kThreads{"GameThread", "GsWorker", "GsSubmit"};
+    static constexpr std::array<const char*, 4> kThreads{"GameThread", "GsWorker", "GsSubmit", "GsRender"};
 
     void run() {
         const auto reach = [this](unsigned long long vsync) {
@@ -189,6 +206,7 @@ private:
         // Read from another thread: close enough for a count.
         const uint64_t compiled = m_runtime.vu1().compiledPairsExecuted();
         const uint64_t interpreted = m_runtime.vu1().interpretedPairsExecuted();
+        ps2_vu_stats::reset();
         const auto begin = std::chrono::steady_clock::now();
         if (!reach(m_to))
             return;
@@ -199,6 +217,11 @@ private:
         std::printf(", VU1 pairs %llu compiled, %llu interpreted\n",
                     static_cast<unsigned long long>(m_runtime.vu1().compiledPairsExecuted() - compiled),
                     static_cast<unsigned long long>(m_runtime.vu1().interpretedPairsExecuted() - interpreted));
+        // PS2_VU_PROGRAM_STATS=1: the same window, VU1 microprogram by microprogram.
+        if (ps2_vu_stats::enabled())
+            std::fputs(ps2_vu_stats::report().c_str(), stdout);
+        // PS2_VU_NATIVE=shadow: native VU1 programs against the microcode since the start.
+        std::fputs(ps2_vu_native::report().c_str(), stdout);
         std::fflush(stdout);
         m_runtime.requestStop();
     }
@@ -234,7 +257,7 @@ int exitCode(const PS2Runtime& runtime, const PS2Runtime::RunResult& result) {
 // the GoToPage native 0x1893C0.
 //
 // With skip_intro (settings.ini, or --skip-intro; read at start-up) the boot leaves out the logos
-// and the intro movie: the go-to-page gets SU_Intro instead (burnout_pages.h, E023 in
+// and the intro movie: the go-to-page gets SU_Intro instead (burnout_pages.h, E031 in
 // docs/FINDINGS.md).
 //
 // A save state keeps the rate it was taken at. When the game is in the front end (game state
@@ -269,14 +292,17 @@ void setArg(R5900Context* ctx, int reg, uint32_t value) {
     ctx->r[reg] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(value)));
 }
 
-// Calls a guest function returning to the continuation; false if the scheduler stopped it.
-bool callGuest(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime, uint32_t function, uint32_t a0, uint32_t a1) {
+// Calls a guest function returning to a continuation; false if the scheduler stopped it.
+bool callGuest(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime, uint32_t function, uint32_t a0, uint32_t a1,
+               uint32_t a2 = 0, uint32_t a3 = 0, uint32_t continuation = g_continuation) {
     setArg(ctx, 4, a0);
     setArg(ctx, 5, a1);
-    setArg(ctx, 31, g_continuation);
+    setArg(ctx, 6, a2);
+    setArg(ctx, 7, a3);
+    setArg(ctx, 31, continuation);
     ctx->pc = function;
     runtime->lookupFunction(function)(rdram, ctx, runtime);
-    return ctx->pc == g_continuation && !ps2_ee_unwind::g_returningToScheduler;
+    return ctx->pc == continuation && !ps2_ee_unwind::g_returningToScheduler;
 }
 
 void continueFrequencySkip(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
@@ -358,6 +384,121 @@ void goToPage(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
         return;
     }
     g_goToPage(rdram, ctx, runtime);
+}
+
+// Holding Start ends a video (runtime/video_skip.h) the way its last frame does. Every video is
+// played by the front end's one video object, 0x43E000, which the front end's frame (0x206C08)
+// updates with 0x19E6A0(a0 = the object, f12 = the frame's time). When that update finds the
+// stream at its end (0x1FA350), it calls the clip's _FunctionOnFinish, whose name is at +0x1A4
+// ("none" for none), with 0x101AC0(name, 0, 0x2480B0(2), 0), an Apt call without arguments, then
+// stops the video with 0x19F018 (+0x1D4 = 0x1D); the next updates close it. Every clip that does
+// not loop names ContinueFlow (ContinueRewardsFlow on the rewards page): the page's way on.
+// While the player holds Start past the hint, the runner makes the same calls right after the
+// update of a frame where a video plays (+0x1D4 = 0x1C), is drawn (+0x1E0, set by its draw
+// callback 0x19F408 and cleared after each frame by 0x209248) and does not loop (+0x1C8), as if
+// its stream had ended there. Like the 50/60 Hz answer, each call returns to a continuation.
+PS2Runtime::RecompiledFunction g_videoUpdate = nullptr;
+uint32_t g_videoContinuation = 0; // guest address of continueVideoEnd
+
+struct VideoEnd {
+    int step = 0;
+    __m128i a0, ra; // the update's call
+} g_videoEnd;
+
+bool videoShown(const uint8_t* rdram) {
+    uint32_t state = 0;
+    std::memcpy(&state, rdram + 0x43E1D4u, sizeof(state));
+    return state == 0x1Cu && rdram[0x43E1E0u] != 0u && rdram[0x43E1C8u] == 0u;
+}
+
+void continueVideoEnd(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    for (;;) {
+        const int step = g_videoEnd.step++;
+        bool finished = true;
+        if (step == 0) { // the frame's update
+            ctx->r[4] = g_videoEnd.a0;
+            setArg(ctx, 31, g_videoContinuation);
+            ctx->pc = 0x19E6A0u;
+            g_videoUpdate(rdram, ctx, runtime);
+            finished = ctx->pc == g_videoContinuation && !ps2_ee_unwind::g_returningToScheduler;
+        } else if (step == 1 && !videoShown(rdram)) // it ended or stopped by itself
+            g_videoEnd.step = 5;
+        else if (step == 1 && std::strcmp(reinterpret_cast<const char*>(rdram + 0x43E1A4u), "none") == 0)
+            g_videoEnd.step = 3;
+        else if (step == 1)
+            finished = callGuest(rdram, ctx, runtime, 0x2480B0u, 2u, 0u, 0u, 0u, g_videoContinuation);
+        else if (step == 2)
+            finished = callGuest(rdram, ctx, runtime, 0x101AC0u, 0x43E1A4u, 0u, getRegU32(ctx, 2), 0u, g_videoContinuation);
+        else if (step == 3)
+            finished = callGuest(rdram, ctx, runtime, 0x19F018u, 0x43E000u, 0u, 0u, 0u, g_videoContinuation);
+        else {
+            if (step == 4)
+                std::printf("[game] ended the video %.32s\n", reinterpret_cast<const char*>(rdram + 0x43E184u));
+            ctx->r[4] = g_videoEnd.a0;
+            ctx->r[31] = g_videoEnd.ra;
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        if (!finished)
+            return;
+    }
+}
+
+void videoUpdate(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    if (g_videoContinuation == 0 || !ps2x::videoSkipping() || !videoShown(rdram)) {
+        g_videoUpdate(rdram, ctx, runtime);
+        return;
+    }
+    g_videoEnd = VideoEnd{0, ctx->r[4], ctx->r[31]};
+    continueVideoEnd(rdram, ctx, runtime);
+}
+
+// settings.ini car_lights (runtime/car_lights.h). 0x2EDC58 adds one light glow to the corona list
+// at a0 + 0x10 (the effects manager 0x1CF9080's first list), whose write pointer is at a0 + 0x30.
+// A car's light groups (front, rear, brake, reverse, indicators) call it from 0x2ED9B8 and
+// 0x2EDAE0, which end where it starts; the traffic signals from 0x311868. The track's lamps go to
+// the same list from 0x1BB988.
+PS2Runtime::RecompiledFunction g_carLight = nullptr;
+
+void carLight(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    const uint32_t returnAddress = getRegU32(ctx, 31);
+    if (ps2x::hostSettings().carLights == 100 || returnAddress < 0x2ED9B8u || returnAddress >= 0x2EDC58u) {
+        g_carLight(rdram, ctx, runtime);
+        return;
+    }
+    const uint32_t pointer = (getRegU32(ctx, 4) + 0x30u) & (PS2_RAM_SIZE - 1) & ~3u;
+    uint32_t before = 0, after = 0;
+    std::memcpy(&before, rdram + pointer, sizeof(before));
+    g_carLight(rdram, ctx, runtime);
+    std::memcpy(&after, rdram + pointer, sizeof(after));
+    if (after == before + 0x40u && (before & (PS2_RAM_SIZE - 1)) <= PS2_RAM_SIZE - 0x40u)
+        ps2x::noteCarLight(rdram + (before & (PS2_RAM_SIZE - 1)));
+}
+
+// The Supercharge's refill arrows (GitHub issue 17). 0x21F8B8 stores at +0x52C of the boost HUD
+// (a0) the refill, car + 0x24E0, times 1 / the bar's size, car + 0x2470 (car = [a0 + 0x740]; DIV.S
+// at 0x21F928, MUL.S at 0x21FD04), then calls 0x220820, the only reader, which lights
+// min(32 x, 16) of the 16 arrows rounded down to an even number. The refill stops at half the
+// size: there the console's divider makes 1 / 720 0x3AB60B61 and x 0.5, 16 arrows, while the
+// host's division rounded toward zero (DIV.S by default, FINDINGS E024) makes it 0x3AB60B60 and x
+// 0x3EFFFFFF, 14: the last two arrows never lit (FINDINGS E030). Here x gets the console's
+// quotient, when it holds the host's product of the same operands.
+// shortcut: only this DIV.S gets the console's quotient; PS2X_EE_EXACT_DIVIDER=1 gives it to all.
+PS2Runtime::RecompiledFunction g_boostArrows = nullptr;
+
+void boostArrows(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    const auto word = [rdram](uint32_t address) {
+        uint32_t value = 0;
+        std::memcpy(&value, rdram + (address & (PS2_RAM_SIZE - 1) & ~3u), sizeof(value));
+        return value;
+    };
+    const uint32_t hud = getRegU32(ctx, 4), car = word(hud + 0x740u);
+    const float size = ps2_bits_float(word(car + 0x2470u)), refill = ps2_bits_float(word(car + 0x24E0u));
+    if (ps2_float_bits(ps2_fmul(refill, ps2_ee_fdiv(1.0f, size))) == word(hud + 0x52Cu)) {
+        const uint32_t x = ps2_float_bits(ps2_fmul(refill, ps2_ee_divider_div(1.0f, size)));
+        std::memcpy(rdram + ((hud + 0x52Cu) & (PS2_RAM_SIZE - 1) & ~3u), &x, sizeof(x));
+    }
+    g_boostArrows(rdram, ctx, runtime);
 }
 
 class CameraWatch {
@@ -466,8 +607,11 @@ int main(int argc, char** argv) {
         const auto options = parse(argc, argv);
         // The window, the GS backend and the pad read these settings when they start.
         std::string settingsErrors;
-        if (!ps2x::loadHostSettings(options.settings, settingsErrors) && !options.headless)
+        if (!ps2x::loadHostSettings(options.settings, settingsErrors) && !options.headless) {
+            // A new installation adapts to its graphics card; files from before keep their behaviour.
+            ps2x::hostSettings().adaptiveResolution = true;
             ps2x::writeHostSettings(options.settings);
+        }
         std::cerr << settingsErrors;
         // A restored state is past the boot.
         g_introSkip = burnout::IntroSkip((options.skipIntro || ps2x::hostSettings().skipIntro) && options.loadState.empty());
@@ -480,7 +624,7 @@ int main(int argc, char** argv) {
         if (options.headless) {
             if (!runtime.memory().initialize() || !runtime.syncCoreSubsystems())
                 throw std::runtime_error("Memory/core initialization failed");
-        } else if (!runtime.initialize("Burnout Dominator - recompilation experiment"))
+        } else if (!runtime.initialize("Burnout Dominator"))
             throw std::runtime_error("Graphics/audio initialization failed");
         if (!runtime.loadELF(options.elf.string()))
             throw std::runtime_error("ELF loading failed");
@@ -493,6 +637,20 @@ int main(int argc, char** argv) {
             if (!runtime.hasFunction(address) && runtime.registerFunction(address, &continueFrequencySkip))
                 g_continuation = address;
         burnout::installFrameRate(runtime);
+        // The window keeps the shape the game draws: 16:9 while the view manager's flag (0x43E7C0
+        // + 0xD) is set. The game sets it once, at boot, from the console's screen size
+        // (FUN_001b48f8), and a save state keeps the flag it was saved with. Read only.
+        ps2x::setGameAspectProbe([rdram = runtime.memory().getRDRAM()] {
+            return rdram[0x43E7CDu] == 1u ? 16.0f / 9.0f : 4.0f / 3.0f;
+        });
+        burnout::installButtonPrompts();
+        ps2x::setMenuArt(burnout::loadMenuArt(options.disc));
+        g_carLight = runtime.lookupFunction(0x2EDC58u);
+        if (g_carLight)
+            runtime.replaceFunction(0x2EDC58u, &carLight);
+        g_boostArrows = runtime.lookupFunction(0x220820u);
+        if (g_boostArrows)
+            runtime.replaceFunction(0x220820u, &boostArrows);
         traceCalls(runtime, options.traceCalls);
         // Frame-end wait of 0x336240 (0x336318-0x336354): it rereads the DMA list words
         // gp-0x7930/-0x792C and flag gp-0x7938, which interrupt handlers change, and stores
@@ -504,6 +662,21 @@ int main(int argc, char** argv) {
             const uint32_t address = (getRegU32(&ctx, 28) - 0x7DD8u) & (PS2_RAM_SIZE - 1) & ~3u;
             std::memcpy(&callback, rdram + address, sizeof(callback));
             return callback == 0u || callback == 0x1B49F0u;
+        });
+        g_videoUpdate = runtime.lookupFunction(0x19E6A0u);
+        if (g_videoUpdate)
+            runtime.replaceFunction(0x19E6A0u, &videoUpdate);
+        for (uint32_t address = 0x19E6A4u; address < 0x19E6C0u && g_videoUpdate && !g_videoContinuation; address += 4)
+            if (!runtime.hasFunction(address) && runtime.registerFunction(address, &continueVideoEnd))
+                g_videoContinuation = address;
+        // Every video is played by the front end's one video object, 0x43E000 (set up by
+        // 0x19EDD8 from a page's Video clip, played by 0x19F070/0x19E6A0, closed by 0x19F1B0):
+        // +0x1D4 is 0x1C from its first frame until it ends or is stopped, and +0x1C8 is set
+        // for the looping menu background (TVID\ABG.M2V), which never ends.
+        ps2x::setVideoCheck([](const uint8_t* rdram) {
+            uint32_t state = 0;
+            std::memcpy(&state, rdram + 0x43E1D4u, sizeof(state));
+            return state == 0x1Cu && rdram[0x43E1C8u] == 0u;
         });
         // loadELF configures roots; apply our explicit mount afterwards.
         auto paths = PS2Runtime::getIoPaths();

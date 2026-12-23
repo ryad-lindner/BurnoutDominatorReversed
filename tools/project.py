@@ -42,6 +42,8 @@ GENERATED = WORK / "generated"
 VU_PROGRAMS = LOCAL / "vu-programs"  # VU1 programs recorded by `run --vu-capture`
 VU_MANIFEST = ROOT / "data" / "vu_programs.manifest"
 VU_SHIPPED = LOCAL / "vu-programs-shipped"  # the manifest's programs, taken from the extracted ELF
+DEFAULT_PROFILE = "Default"
+PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,39}")
 
 
 def sha256(path: Path) -> str:
@@ -66,7 +68,7 @@ def checked_elf() -> Path:
     return elf
 
 
-def run(command: list[str], log_name: str, *, timeout: int | None = None) -> None:
+def run(command: list[str], log_name: str, *, timeout: int | None = None, extra_env: dict | None = None) -> None:
     log = LOCAL / "logs" / log_name
     log.parent.mkdir(parents=True, exist_ok=True)
     # Windows environment names are case-insensitive; inherited duplicate
@@ -75,6 +77,7 @@ def run(command: list[str], log_name: str, *, timeout: int | None = None) -> Non
     if os.name == "nt":
         count = int(env.get("GIT_CONFIG_COUNT", "0"))
         env.update({"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": "core.longpaths", f"GIT_CONFIG_VALUE_{count}": "true"})
+    env.update(extra_env or {})
     print("Running:", subprocess.list2cmdline(command), flush=True)
     with log.open("w", encoding="utf-8") as f:
         result = subprocess.run(command, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
@@ -112,6 +115,7 @@ def generate(args) -> None:
     if map_path and not map_path.is_file():
         raise RuntimeError(f"Missing function map: {map_path}")
     augmentation = None
+    routed: list[str] = []
     if map_path and args.augment:
         # Ghidra misses code reached only through pointers (vtables, callbacks).
         # Written to the work directory, never next to a map kept in the checkout.
@@ -121,8 +125,10 @@ def generate(args) -> None:
         run([sys.executable, str(AUGMENTER), str(elf), str(map_path),
              str(LOCAL / "analysis" / (LOCK["boot_path"] + ".json")), str(augmented), str(report)],
             "augment-function-map.log")
-        augmentation = {key: value for key, value in json.loads(report.read_text(encoding="utf-8")).items()
-                        if key not in ("entries", "rejected")}
+        details = json.loads(report.read_text(encoding="utf-8"))
+        # Entry points inside a function: the recompiler gives that function a resume case for each.
+        routed = details.get("routed", [])
+        augmentation = {key: value for key, value in details.items() if key not in ("entries", "rejected", "routed")}
         augmentation["report"] = str(report)
         map_path = augmented
     cfg = LOCAL / "burnout.toml"
@@ -135,7 +141,7 @@ def generate(args) -> None:
         "single_file_output = false\nlow_memory_mode = true\noutput_worker_threads = 1\n"
         "patch_syscalls = false\npatch_cop0 = false\npatch_cache = false\n"
         "stubs = []\nskip = []\n"
-        f"entry_points = [{toml_string('entry@' + LOCK['entry'])}]\n",
+        f"entry_points = [{', '.join(toml_string(e) for e in ['entry@' + LOCK['entry']] + routed)}]\n",
         encoding="utf-8",
     )
     run([str(args.tool.resolve()), str(cfg)], "recompile.log")
@@ -232,6 +238,25 @@ def foreign_build_tree(build_dir: Path) -> Path | None:
     return source
 
 
+def follow_visual_studio_update(build_dir: Path) -> None:
+    """CMake pins the Visual Studio instance version in the cache and refuses to
+    regenerate the tree once Visual Studio updates itself in place."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return
+    data = cache.read_bytes()
+    entry = re.search(rb"^CMAKE_GENERATOR_INSTANCE:\w+=(.+),version=([^\r\n]+)", data, re.M)
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    # An instance that is gone is left for CMake to report.
+    if not entry or not Path(entry[1].decode()).is_dir() or not vswhere.is_file():
+        return
+    current = subprocess.run([str(vswhere), "-path", entry[1].decode(), "-property", "installationVersion"],
+                             capture_output=True, text=True).stdout.strip()
+    if re.fullmatch(r"[0-9.]+", current) and current.encode() != entry[2]:
+        cache.write_bytes(data[:entry.start(2)] + current.encode() + data[entry.end(2):])
+        print(f"Visual Studio was updated ({entry[2].decode()} -> {current}); build tree updated to match")
+
+
 def default_cmake() -> str:
     """cmake on PATH, else the CMake the build tree was configured with (the
     installer uses the copy bundled with Visual Studio, not on PATH)."""
@@ -274,7 +299,10 @@ def configure(args) -> None:
                # LTO turns the link of ~49k generated functions into a very long
                # single step; keep it for distribution builds only.
                "-DPS2X_ENABLE_LTO=" + ("ON" if args.lto else "OFF"),
-               "-DPS2X_SHOW_WINDOWS_CONSOLE=ON"]
+               "-DPS2X_SHOW_WINDOWS_CONSOLE=ON",
+               # The interpreter that runs this script also runs the build's Python steps: a
+               # portable installation has no other one.
+               "-DPython3_EXECUTABLE=" + Path(sys.executable).as_posix()]
     # paraLLEl-GS (Vulkan) for the game; the CPU rasterizer stays as the
     # run-time fallback and for the tests.
     gs_backend = "PARALLEL_GS" if args.game and args.gs == "parallel" else "CPU"
@@ -301,6 +329,7 @@ def configure(args) -> None:
         command += ["-G", args.generator]
     if args.arch:
         command += ["-A", args.arch]
+    follow_visual_studio_update(args.build_dir)
     run(command, "configure.log")
 
 
@@ -311,27 +340,51 @@ def set_work_dir(args) -> None:
     print(f"Work directory: {target}")
 
 
+def find_msbuild() -> str:
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.is_file():
+        raise RuntimeError("vswhere.exe was not found: install Visual Studio with the C++ workload")
+    # An instance left incomplete by an interrupted update is skipped by -latest, although its
+    # MSBuild and compiler still work.
+    for scope in ("-latest", "-all"):
+        found = subprocess.run([str(vswhere), scope, "-products", "*", "-requires", "Microsoft.Component.MSBuild",
+                                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-find", "MSBuild/**/Bin/MSBuild.exe"],
+                               capture_output=True, text=True).stdout.split("\n")
+        if found[0].strip():
+            return found[0].strip()
+    raise RuntimeError("MSBuild.exe was not found in an installed Visual Studio instance")
+
+
+def msbuild(build_dir: Path, target: str, jobs: int) -> None:
+    projects = list(build_dir.rglob(target + ".vcxproj"))
+    if len(projects) != 1:
+        raise RuntimeError(f"Expected one Visual Studio project for {target}; found {len(projects)}. Run configure first.")
+    # run() gives MSBuild an environment without Path/PATH duplicates, which stop it before the compiler starts.
+    run([find_msbuild(), str(projects[0]), "/p:Configuration=Release", "/p:Platform=x64", "/p:MultiProcessorCompilation=true",
+         f"/m:{jobs}", "/nr:false", "/verbosity:minimal"], "native-build-" + target + ".log",
+        extra_env={"_CL_": (os.environ.get("_CL_", "") + f" /MP{jobs}").strip()})
+
+
+TOOLS_AND_TESTS = ["ps2_recomp", "ps2_analyzer", "ps2x_tests", "ps2_iop_emulator_tests", "ps2_iop_import_tests",
+                   "ps2_iop_compatibility_tests", "ps2_iop_import_version_tests", "ps2_iso9660_tests", "ps2_spu2_tests",
+                   "burnout_overrides_tests", "vu1_native_tests"]
+
+
 def build(args) -> None:
     foreign = foreign_build_tree(args.build_dir)
     if foreign:
         # Building it would compile the other checkout's sources.
         raise RuntimeError(f"{args.build_dir} was configured for another checkout ({foreign}). "
                            "Run configure first (tools/install.py does it).")
+    targets = args.target or (["ps2EntryRunner"] if args.game else TOOLS_AND_TESTS)
     cache = args.build_dir / "CMakeCache.txt"
     if os.name == "nt" and cache.is_file() and "CMAKE_GENERATOR:INTERNAL=Visual Studio" in cache.read_text(encoding="utf-8", errors="replace"):
-        pwsh = shutil.which("pwsh")
-        if not pwsh:
-            raise RuntimeError("PowerShell 7 is required for the MSBuild environment wrapper (scripts/Invoke-MSBuild.ps1)")
-        targets = ["ps2EntryRunner"] if args.game else [
-            "ps2_recomp", "ps2_analyzer", "ps2x_tests", "ps2_iop_emulator_tests", "ps2_iop_import_tests",
-            "ps2_iop_compatibility_tests", "ps2_iop_import_version_tests", "ps2_iso9660_tests", "ps2_spu2_tests", "burnout_overrides_tests"]
+        follow_visual_studio_update(args.build_dir)
         for target in targets:
-            run([pwsh, "-NoProfile", "-File", str(ROOT / "scripts" / "Invoke-MSBuild.ps1"),
-                 "-BuildDirectory", str(args.build_dir.resolve()), "-Target", target,
-                 "-Jobs", str(args.jobs), "-LogPath", str(LOCAL / "logs" / ("msbuild-" + target + ".log"))], "native-build-" + target + ".log")
+            msbuild(args.build_dir.resolve(), target, min(args.jobs, 64))
         return
     command = [args.cmake, "--build", str(args.build_dir.resolve()), "--config", "Release", "--parallel", str(args.jobs), "--target"]
-    command += ["ps2EntryRunner"] if args.game else ["ps2_recomp", "ps2_analyzer", "ps2x_tests", "ps2_iop_emulator_tests", "ps2_iop_import_tests", "ps2_iop_compatibility_tests", "ps2_iop_import_version_tests", "ps2_iso9660_tests", "ps2_spu2_tests", "burnout_overrides_tests"]
+    command += targets
     run(command, "native-build.log")
 
 
@@ -358,10 +411,56 @@ def verified_iso() -> Path:
 
 def default_exe() -> Path:
     for candidate in [WORK / "build" / "ps2xRuntime" / "Release" / "burnout_dominator.exe",
+                      WORK / "build" / "ps2xRuntime" / "burnout_dominator.exe",  # Ninja, the downloaded compiler
                       WORK / "build" / "ps2xRuntime" / "burnout_dominator"]:
         if candidate.is_file():
             return candidate
     raise RuntimeError("Game executable not found; build it with: project.py build --game")
+
+
+def settings_file() -> Path:
+    """Player settings: next to Play.bat, or where the launcher of a portable installation says
+    (the project's folder is replaced by updates there). The game writes the defaults on first launch."""
+    return Path(os.environ["BDR_SETTINGS"]) if os.environ.get("BDR_SETTINGS") else ROOT / "settings.ini"
+
+
+def profiles_root() -> Path | None:
+    """Where a portable installation keeps its save profiles: <folder>/save, in sight next to the program.
+    None in a Git checkout, whose saves are in the work directory."""
+    portable = os.environ.get("BDR_PORTABLE")
+    return Path(portable) / "save" if portable else None
+
+
+def profile_dir(profile: str | None, local: Path | None = None, root: Path | None = None) -> Path:
+    """A save profile's folder: its memory cards ("saves", "saves_slot1") and its save states ("states").
+    <folder>/save/<profile> in a portable installation. In a Git checkout the default profile is
+    <work>/local, where saves were before profiles existed, and the others <work>/local/profiles/<profile>."""
+    name = profile or DEFAULT_PROFILE
+    if not PROFILE_NAME.fullmatch(name):
+        raise RuntimeError(f"Profile name {name!r}: use letters, digits, spaces, - and _ (40 at most)")
+    local, root = local or LOCAL, root or profiles_root()
+    if root:
+        return root / name
+    return local if name == DEFAULT_PROFILE else local / "profiles" / name
+
+
+def save_dir(profile: str | None) -> Path:
+    """The memory card folder of a save profile; the game keeps its save states next to it."""
+    return profile_dir(profile) / "saves"
+
+
+def adopt_saves(local: Path | None = None, root: Path | None = None) -> None:
+    """Move the saves of a portable installation made before version 1.1.3, which kept them in the work
+    directory, to <folder>/save. Nothing is replaced: a folder that is already there stays."""
+    local, root = local or LOCAL, root or profiles_root()
+    if not root:
+        return
+    moves = [(local / part, root / DEFAULT_PROFILE / part) for part in ("saves", "saves_slot1", "states")]
+    moves += [(folder, root / folder.name) for folder in sorted((local / "profiles").glob("*"))]
+    for source, target in moves:
+        if source.is_dir() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
 
 
 def launch(args) -> None:
@@ -372,9 +471,10 @@ def launch(args) -> None:
     command = [str(exe), str(elf)]
     if not args.no_iso:
         command += ["--iso", str(verified_iso())]
-    command += ["--disc", str(LOCAL / "disc"), "--save", str(LOCAL / "saves")]
-    # Player settings next to Play.bat; the game writes the defaults on first launch.
-    command += ["--settings", str(ROOT / "settings.ini")]
+    saves = save_dir(args.profile)
+    saves.mkdir(parents=True, exist_ok=True)
+    command += ["--disc", str(LOCAL / "disc"), "--save", str(saves)]
+    command += ["--settings", str(settings_file())]
     seconds = args.seconds or args.smoke_seconds
     if args.headless or args.smoke_seconds:
         command.append("--headless")
@@ -405,14 +505,24 @@ def launch(args) -> None:
         VU_PROGRAMS.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, PS2_VU_PROGRAM_PROFILE=str(VU_PROGRAMS))
     with log.open("w", encoding="utf-8") as f:
-        try:
-            result = subprocess.run(command, cwd=WORK, stdout=f, stderr=subprocess.STDOUT, env=env,
-                                    timeout=seconds + 60 if seconds else None)
-            code = result.returncode
-        except subprocess.TimeoutExpired:
-            code = "host-timeout"
-    tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-args.tail:]
-    print("\n".join(tail))
+        if args.echo:
+            # The launcher shows the game's output as it comes.
+            with subprocess.Popen(command, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                                  encoding="utf-8", errors="replace") as game:
+                for line in game.stdout:
+                    f.write(line)
+                    print(line, end="", flush=True)
+            code = game.returncode
+        else:
+            try:
+                result = subprocess.run(command, cwd=WORK, stdout=f, stderr=subprocess.STDOUT, env=env,
+                                        timeout=seconds + 60 if seconds else None)
+                code = result.returncode
+            except subprocess.TimeoutExpired:
+                code = "host-timeout"
+    if not args.echo:
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-args.tail:]
+        print("\n".join(tail))
     print(f"Log: {log}\nExit code: {code}")
     if code not in (0, 124):
         raise RuntimeError(f"Game exited with {code} (124 = time limit, 3 = missing function)")
@@ -462,6 +572,8 @@ def main() -> int:
                            help="GS backend of the game: paraLLEl-GS on Vulkan (default) or the CPU rasterizer")
         else:
             p.add_argument("--jobs", default=4, type=int)
+            p.add_argument("--target", action="append",
+                           help="Build only this CMake target (repeatable); default: the game, or the tools and every test")
         p.set_defaults(func=function)
     p = sub.add_parser("run")
     p.add_argument("--exe", type=Path, help="Defaults to the game executable in <work>/build")
@@ -477,6 +589,10 @@ def main() -> int:
     p.add_argument("--tail", default=40, type=int, help="Log lines printed after the run")
     p.add_argument("--trace-calls", type=hex_list, help="Log calls and returns of these guest functions (0xADDR,...)")
     p.add_argument("--trace-watch", type=hex_list, help="32-bit guest words printed with each trace line (0xADDR,...)")
+    p.add_argument("--profile", help="Save profile: its own memory card and save states, under "
+                                     "<work>/local/profiles/<name> (default: <work>/local/saves), "
+                                     "or <folder>/save/<name> in a portable installation")
+    p.add_argument("--echo", action="store_true", help="Print the game's output as it comes, not the log's tail")
     p.add_argument("--state", type=Path,
                    help="Save state slot: F5 saves it, F7 loads it (default <work>/local/states/quick.bdrstate)")
     p.add_argument("--load-state", type=Path, nargs="?", const=LOCAL / "states" / "quick.bdrstate",
