@@ -2,6 +2,10 @@
 
 Complete base kept from `ran-j/PS2Recomp`, at the commit given in `UPSTREAM.json`, under its GPLv3 license. Game files and their translation stay in directories ignored by Git.
 
+## ps2xStudio builds against a fixed ImGuiFileDialog (December 23, 2026)
+
+- `ps2xStudio/CMakeLists.txt`: ImGuiFileDialog was fetched from its `master` branch, which renamed its public functions to camelCase on November 28, 2026, so a fresh build tree stopped at `GUI.cpp`, in CI too. It is now fetched at `d0e97b2`, the last revision before those changes that CI built. The other Studio libraries still follow their branches.
+
 ## paraLLEl-GS uploads up to 5 layers of a super-sampled texture an invocation (November 18, 2026)
 
 - `ps2xRuntime/src/lib/gs/shaders/pgs_upload_ssaa.spv.h`, built by `tools/pgs_shader.py`, replaces `shaders.upload[1]` in `gs_renderer.cpp`. A texture read from a super-sampled frame buffer has a layer for the single-sampled texels and one for each sample. Upstream's `upload.comp` (`SUPER_SAMPLED`) ran one workgroup a layer: each layer swizzled the texel's VRAM address and read its single-sampled word again, and each sample layer read the same reference word. The change loops over up to 5 layers in one invocation (`UploadLayersPerInvocation`), with the same per-layer code, and `upload_texture` and `allocate_upload_indirection` dispatch ceil(layers / 5) layers instead of all of them: one at 4 samples a pixel, 4 at 16. The texels written are the same.

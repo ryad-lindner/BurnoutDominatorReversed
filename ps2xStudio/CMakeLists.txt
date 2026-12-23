@@ -32,8 +32,7 @@ FetchContent_Declare(
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    GIT_TAG        d0e97b2adc3d3452d72c750c7305dc0291acd052 # before master renamed its functions
 )
 
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
