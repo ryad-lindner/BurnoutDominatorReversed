@@ -272,6 +272,7 @@ class InstallTests(unittest.TestCase):
         linux = "\n".join(install.final_message(False))
         self.assertNotIn("Play.bat", linux)
         self.assertIn("python3 tools/project.py run", linux)
+        self.assertIn("./play.sh", linux)
         self.assertNotIn("menu yet", linux)
         with mock.patch.dict(os.environ, {"BDR_PORTABLE": "folder"}):
             self.assertNotIn(".bat", "\n".join(install.final_message(True)))

@@ -13,6 +13,8 @@ permissions:
 
 jobs:
   release:
+    # A fork's main carries upstream's version headings: only upstream publishes them.
+    if: github.repository == 'literalynn/BurnoutDominatorReversed'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

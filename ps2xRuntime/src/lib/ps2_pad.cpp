@@ -52,6 +52,7 @@ namespace
         uint16_t pressed = 0u;
         float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
         bool guide = false;
+        bool attached = false; // a gamepad is there, even if no player has claimed it yet; kind is its kind
         ps2x::InputDevice kind = ps2x::InputDevice::Xbox;
     };
 
@@ -66,7 +67,7 @@ namespace
     struct OpenController
     {
         SDL_GameController *controller;
-        uint16_t pressed;
+        uint32_t pressed; // pressedButtons()
         // Until 250 ms after the open, buttons down are taken as the resting state, not as a
         // press: a pedal at rest may be one, and some drivers report the state only later.
         Uint32 opened;
@@ -87,7 +88,9 @@ namespace
                                  motors ? 10000u : 0u);
     }
 
-    uint16_t pressedButtons(SDL_GameController *controller)
+    constexpr uint32_t kGuidePressed = 1u << 16; // next to the 16 PAD_* bits
+
+    uint32_t pressedButtons(SDL_GameController *controller)
     {
         static constexpr std::pair<SDL_GameControllerButton, uint16_t> kButtons[] = {
             {SDL_CONTROLLER_BUTTON_DPAD_UP, PAD_UP}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, PAD_DOWN},
@@ -97,7 +100,7 @@ namespace
             {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, PAD_L1}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, PAD_R1},
             {SDL_CONTROLLER_BUTTON_START, PAD_START}, {SDL_CONTROLLER_BUTTON_BACK, PAD_SELECT},
             {SDL_CONTROLLER_BUTTON_LEFTSTICK, PAD_L3}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, PAD_R3}};
-        uint16_t pressed = 0u;
+        uint32_t pressed = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_GUIDE) ? kGuidePressed : 0u;
         for (const auto &[button, mask] : kButtons)
             if (SDL_GameControllerGetButton(controller, button))
                 pressed |= mask;
@@ -107,6 +110,19 @@ namespace
         if (SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > kTriggerPressed)
             pressed |= PAD_R2;
         return pressed;
+    }
+
+    ps2x::InputDevice kindOf(SDL_GameController *controller)
+    {
+        switch (SDL_GameControllerGetType(controller))
+        {
+        case SDL_CONTROLLER_TYPE_PS3:
+        case SDL_CONTROLLER_TYPE_PS4:
+        case SDL_CONTROLLER_TYPE_PS5:
+            return ps2x::InputDevice::PlayStation;
+        default:
+            return ps2x::InputDevice::Xbox;
+        }
     }
 
     bool isKnown(SDL_JoystickID id)
@@ -184,7 +200,7 @@ namespace
         }
         for (OpenController &open : g_controllers)
         {
-            const uint16_t pressed = pressedButtons(open.controller);
+            const uint32_t pressed = pressedButtons(open.controller);
             if (now - open.opened >= 250u && !g_controller && (pressed & ~open.pressed) != 0u)
             {
                 std::lock_guard lock(g_rumbleMutex);
@@ -195,8 +211,14 @@ namespace
             }
             open.pressed = pressed;
             if (open.controller == g_controller)
-                input.pressed = pressed;
+            {
+                input.pressed = static_cast<uint16_t>(pressed);
+                input.guide = (pressed & kGuidePressed) != 0u;
+            }
         }
+        input.attached = !g_controllers.empty();
+        if (input.attached)
+            input.kind = kindOf(g_controller ? g_controller : g_controllers.front().controller);
         SDL_GameController *controller = g_controller;
         if (!controller)
             return false;
@@ -207,23 +229,12 @@ namespace
             g_vibration = !g_vibration;
             rumble(controller, g_vibration ? g_rumble : 0u);
         }
-        input.guide = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_GUIDE) != 0;
         auto axis = [&](SDL_GameControllerAxis which)
         { return std::max(-1.0f, SDL_GameControllerGetAxis(controller, which) / 32767.0f); };
         input.lx = axis(SDL_CONTROLLER_AXIS_LEFTX);
         input.ly = axis(SDL_CONTROLLER_AXIS_LEFTY);
         input.rx = axis(SDL_CONTROLLER_AXIS_RIGHTX);
         input.ry = axis(SDL_CONTROLLER_AXIS_RIGHTY);
-        switch (SDL_GameControllerGetType(controller))
-        {
-        case SDL_CONTROLLER_TYPE_PS3:
-        case SDL_CONTROLLER_TYPE_PS4:
-        case SDL_CONTROLLER_TYPE_PS5:
-            input.kind = ps2x::InputDevice::PlayStation;
-            break;
-        default:
-            break;
-        }
         static bool reported = false;
         if (!reported && input.pressed != 0u)
         {
@@ -242,6 +253,7 @@ namespace
                 gamepad = index;
         if (gamepad < 0)
             return false;
+        input.attached = true;
         static constexpr std::pair<int, uint16_t> kButtons[] = {
             {GAMEPAD_BUTTON_LEFT_FACE_UP, PAD_UP}, {GAMEPAD_BUTTON_LEFT_FACE_DOWN, PAD_DOWN},
             {GAMEPAD_BUTTON_LEFT_FACE_LEFT, PAD_LEFT}, {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, PAD_RIGHT},
@@ -368,7 +380,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     // Prompts follow the last device used; both at once keep the current one.
     if (gamepadUsed != keyboardUsed)
         ps2x::noteInputDevice(gamepadUsed ? pad.kind : ps2x::InputDevice::Keyboard);
-    else if (!g_deviceUsed && gamepad)
+    else if (!g_deviceUsed && pad.attached)
         g_lastDevice = pad.kind;
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);

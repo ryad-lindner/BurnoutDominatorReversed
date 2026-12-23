@@ -127,7 +127,7 @@ cd BurnoutDominatorReversed
 python tools/launcher.py        # Windows: Launcher.bat
 ```
 
-The launcher then opens as a page in a browser window, and the game's files go to a work directory outside the checkout (`C:\bdr-work` on Windows, `~/bdr-work` elsewhere). Without the launcher: `python tools/install.py --iso <ISO>` (on Windows without Visual Studio it offers the C++ Build Tools download; `--download-compiler` accepts it), then `python tools/project.py run`. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the details.
+The launcher then opens as a page in a browser window, and the game's files go to a work directory outside the checkout (`C:\bdr-work` on Windows, `~/bdr-work` elsewhere). Without the launcher: `python tools/install.py --iso <ISO>` (on Windows without Visual Studio it offers the C++ Build Tools download; `--download-compiler` accepts it), then `python tools/project.py run` (`./play.sh` on Linux and macOS). [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the details.
 
 ## The launcher
 
@@ -177,7 +177,8 @@ The launcher's Settings tab, the game's **F1** menu and `settings.ini` (in the i
 | Setting | Default | |
 |---|---|---|
 | `window_width`, `window_height` | 1280 × 720 | start-up window size |
-| `fullscreen` | false | borderless full screen |
+| `fullscreen` | false | full screen (a borderless window on Windows and macOS) |
+| `display_server` | auto | Linux: `wayland`, `x11` or `auto`, which takes Wayland when the session has it, and X11 otherwise or when Steam started the game |
 | `vsync`, `fps_limit` | true, 0 | display sync and cap |
 | `aspect` | 16:9 | `16:9`, `4:3` or `stretch`. With `16:9` the game draws a wider view. A change applies from the game's next start (a save state keeps the view it was saved with); until then the window keeps the shape the game draws. `stretch` fills the window with the picture |
 | `smooth_scaling` | true | bilinear enlargement |

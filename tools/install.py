@@ -546,7 +546,7 @@ def final_message(windows: bool) -> list[str]:
     elif windows:
         launch = "To start the game: Play in the launcher (Launcher.bat), or double-click Play.bat."
     else:
-        launch = "To start the game: python3 tools/launcher.py, or python3 tools/project.py run"
+        launch = "To start the game: python3 tools/launcher.py, or ./play.sh (python3 tools/project.py run)"
     return [launch, "Keep the ISO where it is: the game reads it at every launch."]
 
 
