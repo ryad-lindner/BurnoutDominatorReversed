@@ -1,0 +1,101 @@
+# Changelog
+
+What changes for players, newest first. The launcher shows the entries an update brings before installing it, and each version is a release on GitHub. Technical details are in `docs/CHANGES.md` and the commit log.
+
+## 1.5.3 (November 17, 2026)
+
+- **Two processor threads feed the graphics card**: the work of sending each frame to the graphics card is now shared between two threads instead of one, so the thread that was the busiest works about a third less. With an RTX 5090 at 16 samples a pixel and 165 Hz, about 3% more frames a second, the graphics card kept busy 91% of the time instead of 88%. PCs whose processor held the game back gain more. The picture is the same, pixel for pixel.
+- **Faster at high quality on Linux**: the game no longer copies each finished frame in memory before showing it. At 16 samples a pixel with high resolution, that is a 21 MB copy less per frame, and the thread that runs the graphics units works about a quarter less. On Windows, frames already went straight to the window. The picture is the same, pixel for pixel.
+- The game uses a little less processor time to send each frame to the graphics card: it reuses its texture images of every size instead of creating and destroying about 90 of them a frame, and it reads each shape's corners without making the processor wait for its own writes. About 3% less time on that thread with an RTX 5090 at 16 samples a pixel, about 10% less with a small integrated chip. The picture is the same, pixel for pixel.
+- The game's own code also runs about 3% faster: it reads the console's registers the way they were written. This update rebuilds the whole game, which takes longer than usual the first time.
+- **The Supercharge's refill arrows light up to the last one**: during a Supercharge (the blue boost), the orange arrows that show the boost bar refilling stopped two short of the end. Only the display was wrong: the refill itself was complete. The arrows now all light up and flash, as on a PS2; a division gave a result a tiny bit smaller than the PS2's. GitHub issue 17.
+
+## 1.5.2 (November 15, 2026)
+
+- **No more choppy sound when the PC cannot keep up**: when a race or the car selection was too heavy for the PC to draw every frame, the game kept its speed but its sound slowed down to the frames drawn. It sounded choppy, and below half speed it broke up. The sound now keeps real time. GitHub issue 14.
+- **Less work for the graphics card at high quality**: at 16 samples a pixel the graphics card shades fewer hidden surfaces, prepares textures while it updates palettes instead of waiting for them, draws the speed blur in far fewer separate steps, and no longer starts a whole drawing step for a single shape when its work queue fills up. About 11% less graphics card time a frame. The picture is the same, pixel for pixel.
+
+## 1.5.1 (November 14, 2026)
+
+- **Less work for the graphics card**: after each frame, the game no longer copies the graphics memory back from the card when nothing reads it: about 16% less graphics card time a frame at the default quality on NVIDIA cards.
+- **Faster on AMD and Intel graphics**: the game prepares the next frame while the graphics card finishes the current one, instead of waiting for it: about 6% faster on a small integrated chip, and up to a quarter faster at 16 samples a pixel. The picture is not shown any later.
+
+## 1.5.0 (November 13, 2026)
+
+- **Faster installation and updates**: the game's code is now translated once instead of almost twice, so there is half as much to compile and the game file is a third smaller. The installer no longer builds test programs players never use (about 20 minutes saved on a first installation) and skips graphics routines the game already has in a faster form. This update translates and builds the whole game again, once.
+- **Smoother loading on hard disks**: the game reads the disc image ahead of what it asks for, so music, the track being driven and files being loaded wait less for the disk.
+- The game uses a little less processor time: about 6% less in a race.
+- Save states made with this version cannot be loaded by older versions; older save states still load.
+
+## 1.4.0 (November 13, 2026)
+
+- **AMD graphics cards no longer crash at start**: on Radeon cards the game closed about a second after starting, when it drew its first textured picture (AMD's shader compiler crashed on one of the graphics shaders; the graphics library now avoids it). GitHub issue 13.
+- **Adaptive resolution**: when the graphics card cannot keep up, the picture steps down (4x, then 2x, then the PS2's resolution) and goes back up once the card has room, instead of the game slowing down. It is on for new installations. On an existing one, turn on "Adaptive resolution" in the launcher's settings or in the F1 menu, which says when the picture is lowered.
+- **Fewer stutters on a first start**: at start-up the game now prepares only the graphics shaders it really uses, in a few seconds. It used to spend minutes of processor time on thousands it never uses, and still froze for a fifth of a second each time a race showed something new for the first time. This mattered on the first start and after a graphics driver update, and most on small processors.
+- **Laptops with two graphics chips** (NVIDIA Optimus, AMD switchable graphics) now draw the window on the dedicated card, where the game already renders, instead of copying every frame to the integrated one.
+
+## 1.3.0 (November 13, 2026)
+
+- **No Visual Studio needed on Windows**: when no C++ compiler is installed, the launcher offers to download Microsoft's C++ Build Tools, CMake and Ninja into the game's folder (about 500 MB, 1.25 GB once unpacked) once you accept Microsoft's licence. Nothing is installed on the system and no administrator rights are needed; deleting the folder removes them. A Visual Studio you already have is still used.
+- **Skip any video**: while a video plays, hold Start (or the key bound to it) for a second and it ends at once, the way it ends when you watch it to the end, including the Basic Training video the game shows once per profile and does not let you skip. One hold skips all three videos at start-up. Setting "Skip videos".
+- **Button prompts for your controller**: the ✕ ○ □ △ and L1/R1 symbols become A B X Y and LB RB LT RT on Xbox and other gamepads, or the key you bound on the keyboard, and they change as soon as you use another device. Setting "Button prompts": Auto, PlayStation, Xbox or Keyboard (a PlayStation pad that shows up as an Xbox pad, through DSX for example, needs "PlayStation").
+- **Brighter car lights**, optional: "Car lights" at 150 % or 200 % makes headlights and tail lights brighter, to see traffic sooner. It brightens every car, yours and the rivals' included. Off by default.
+- **A new F1 menu** in the game's own font, art and sounds, usable with a gamepad: hold Select (or press the Guide button) to open it. It has a **Quit game** entry, which asks first and waits for a save in progress to finish before closing the game.
+- **16:9 without stretching**: the window now always shows the picture in the shape the game draws. Switching "Picture shape" while playing no longer stretches the 4:3 view; the game draws 16:9 from its next start. New installations start in 16:9, in a 1280 × 720 window.
+- Videos play with half the processor time they took.
+- **Builds on PCs with less memory**: the installation no longer stops with "compiler is out of heap space". It compiles fewer files at once when the PC has little memory.
+- **Free up disk space**: once the game is built, a small button in the launcher's Installation card deletes the files only building needs (about 12 GB). The game still plays, but the next update has to build the whole game again (30 to 90 minutes) instead of only what changed.
+- Above 60 frames a second, the menus' animations keep the console's speed: the scrolling text of the World Tour pages no longer runs four times too fast at 240.
+
+## 1.2.3 (November 11, 2026)
+
+- **Browse no longer closes the launcher**: choosing the ISO, or a folder of saves, in the Browse window closed the launcher's window as soon as the choice was made.
+
+## 1.2.2 (November 10, 2026)
+
+- Linux: the launcher's window also builds with the Clang compiler (it fell back to the page).
+
+## 1.2.1 (November 10, 2026)
+
+- The launcher shows the red B again; only its icon in the taskbar and the title bar is grey.
+
+## 1.2.0 (November 10, 2026)
+
+- **The launcher has a window of its own**, drawn by the program itself instead of a page in Edge: same tabs, same settings, nothing to translate. It is the same on Windows, Linux and macOS. On Windows it is inside `BurnoutDominator.exe`; on Linux and macOS `BurnoutDominator.py` builds it the first time (about a minute) and after each update. If it cannot start, the launcher opens as a page like before.
+- `BurnoutDominator.exe` now updates itself with the rest: after this update, the next start of the launcher opens the new window.
+
+## 1.1.4 (November 10, 2026)
+
+- **Sharper HUD and menus in high resolution**: the race display (speed, laps, positions, the names over the rivals) and the menus' text and art are now smooth at 2x and 4x instead of showing big square pixels. The setting is "Smooth HUD", on by default.
+- **16:9 explained**: the game reads the screen shape when it starts. After changing "Picture shape" to or from 16:9, restart the game to get the wider view; a save state keeps the view it was saved with. "Stretch" fills the window with the 4:3 view.
+- The launcher's icon is now a grey B, so it is not mistaken for the game, which keeps the red one.
+
+## 1.1.3 (November 10, 2026)
+
+- **A `save` folder**: in an installation made with `BurnoutDominator.exe`, your saves are now in the `save` folder next to it, one folder per profile (`save\Default`...). The saves you already have move there by themselves at the launcher's next start.
+- The game's window and its executable carry the game's icon, and the window is titled "Burnout Dominator".
+
+## 1.1.2 (November 10, 2026)
+
+- **Browse buttons fixed**: the window to choose the ISO or a folder of saves opened behind the launcher, so nothing seemed to happen. It now opens in front of it.
+
+## 1.1.1 (November 10, 2026)
+
+- **Settings tab redone**: the settings are grouped by subject, with switches, sliders and choices, and a line that says what each one does. A change is saved at once. To change a key, press + and then the key.
+- **Saves from elsewhere**: a new save profile can start with a copy of the saves in a folder you give, another installation's for example.
+- The launcher's window opens at 1280 × 720 (16:9).
+- Edge no longer offers to translate the launcher's window.
+
+## 1.1.0 (November 10, 2026)
+
+- **One file to install.** Download `BurnoutDominator.exe` (Windows) or `BurnoutDominator.py` (Linux, macOS) from the latest release, put it in an empty folder and start it. It downloads what it needs into that folder (on Windows a Python and a Git of its own) and everything stays there: the project, the game's files, the settings and the saves. The folder can be moved.
+- **A new launcher**: a sober, dark window of its own, with tabs for the game, its console, the settings and updates.
+- **Less to install first.** PowerShell 7 is no longer needed; on Windows only the C++ compiler (Visual Studio or its Build Tools) has to be there.
+- **Updates without Git.** The launcher downloads the new version's files and the build only compiles what changed.
+
+## 1.0.0 (November 10, 2026)
+
+- **Launcher** (`Launcher.bat`): one window to choose the ISO, generate the code and build the game, pick a save profile, play, read the console and change the settings. No console window stays open while you play.
+- **Save profiles**: each profile has its own memory card and save states. The saves you already have are the profile "Default".
+- **Updates**: the launcher's Updates tab checks GitHub, shows what the new version brings and installs it.
+- **Real 16:9**: with `aspect = 16:9` the game draws a true widescreen picture by itself, because the console now tells it that the screen is 16:9. The game reads it when it starts.

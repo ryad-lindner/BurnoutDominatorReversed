@@ -135,14 +135,20 @@ namespace ps2x
                 return parseBool(value, s.progressiveScan);
             if (key == "high_resolution")
                 return parseBool(value, s.highResolution);
+            if (key == "adaptive_resolution")
+                return parseBool(value, s.adaptiveResolution);
             if (key == "fxaa")
                 return parseBool(value, s.fxaa);
             if (key == "hud_smoothing")
                 return parseBool(value, s.hudSmoothing);
+            if (key == "car_lights")
+                return parseInt(value, 100, 200, s.carLights);
             if (key == "gs_thread")
                 return parseBool(value, s.gsThread);
             if (key == "fast_loading")
                 return parseBool(value, s.fastLoading);
+            if (key == "video_skip")
+                return parseBool(value, s.videoSkip);
             if (key == "keep_speed")
                 return parseBool(value, s.keepSpeed);
             if (key == "skip_intro")
@@ -156,6 +162,9 @@ namespace ps2x
             }
             if (key == "gamepad_mappings")
                 return s.gamepadMappings = value, true;
+            if (key == "button_prompts")
+                return (value == "auto" || value == "playstation" || value == "xbox" || value == "keyboard") &&
+                       (s.buttonPrompts = value, true);
             if (key == "volume")
                 return parseInt(value, 0, 100, s.volume);
             if (key == "refresh_rate")
@@ -276,7 +285,11 @@ namespace ps2x
                 "vsync = " << (s.vsync ? "true" : "false") << "\n"
                 "fps_limit = " << s.fpsLimit << "\n"
                 "\n"
-                "# Picture shape: 4:3, 16:9 (turn on widescreen in the game's options too) or stretch.\n"
+                "# Picture shape: 16:9, 4:3 or stretch (the picture fills the window). With 16:9 the console\n"
+                "# tells the game that the screen is 16:9 and the game draws a wider view. The game asks once,\n"
+                "# when it starts, and a save state keeps the view it was saved with: a change applies from the\n"
+                "# game's next start, and until then the window keeps the shape the game draws. The game has no\n"
+                "# widescreen option of its own.\n"
                 "aspect = " << s.aspect << "\n"
                 "# Smooth (bilinear) enlargement instead of sharp pixels.\n"
                 "smooth_scaling = " << (s.smoothScaling ? "true" : "false") << "\n"
@@ -289,15 +302,24 @@ namespace ps2x
                 "# wide) with super_sampling 4 or 8 (8 smooths the edges), four times (2560) with 16.\n"
                 "# F1 > Resolution changes both.\n"
                 "high_resolution = " << (s.highResolution ? "true" : "false") << "\n"
+                "# adaptive_resolution lowers the resolution (4x to 2x to the PS2's) while the graphics card\n"
+                "# cannot keep up, and raises it again once the card has room.\n"
+                "adaptive_resolution = " << (s.adaptiveResolution ? "true" : "false") << "\n"
                 "# fxaa smooths the edges of the finished picture; hud_smoothing makes the HUD and menu art\n"
                 "# smooth instead of blocky at 2x and 4x.\n"
                 "fxaa = " << (s.fxaa ? "true" : "false") << "\n"
                 "hud_smoothing = " << (s.hudSmoothing ? "true" : "false") << "\n"
+                "# car_lights makes the glow of every car's headlights, tail lights and indicators\n"
+                "# brighter, in percent: 100 is the original, 150 and 200 show traffic from further away.\n"
+                "car_lights = " << s.carLights << "\n"
                 "\n"
                 "# gs_thread runs the PS2 graphics units (VIF1, VU1, GS) on a second CPU core.\n"
                 "gs_thread = " << (s.gsThread ? "true" : "false") << "\n"
                 "# fast_loading runs loading screens (silent, mostly idle) faster than real time.\n"
                 "fast_loading = " << (s.fastLoading ? "true" : "false") << "\n"
+                "# video_skip: holding Start (or its key) for a second skips any video, even one the game\n"
+                "# does not let you skip, and those that follow while it is held: the game goes on at once.\n"
+                "video_skip = " << (s.videoSkip ? "true" : "false") << "\n"
                 "# keep_speed keeps the game's speed when the graphics cannot keep up: the game runs more\n"
                 "# simulation steps per drawn frame instead of slowing down. It starts with the next race.\n"
                 "keep_speed = " << (s.keepSpeed ? "true" : "false") << "\n"
@@ -311,6 +333,10 @@ namespace ps2x
                 "gamepad_mappings = " << s.gamepadMappings << "\n"
                 "# vibration passes the game's pad vibration on to the gamepad.\n"
                 "vibration = " << (s.vibration ? "true" : "false") << "\n"
+                "# button_prompts draws the game's button symbols for a device: auto (the one you pressed\n"
+                "# something on last, which changes as you play), playstation, xbox or keyboard (the first\n"
+                "# key bound to each button).\n"
+                "button_prompts = " << s.buttonPrompts << "\n"
                 "\n"
                 "# Sound volume in percent, and a frames-per-second counter in the window corner.\n"
                 "volume = " << s.volume << "\n"

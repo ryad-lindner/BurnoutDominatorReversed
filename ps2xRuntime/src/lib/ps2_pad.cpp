@@ -2,11 +2,15 @@
 #include "ps2_host_backend.h"
 #include "runtime/gamepad_rumble.h"
 #include "runtime/host_settings.h"
+#include "runtime/input_device.h"
 #include "runtime/settings_menu.h"
 #include <algorithm>
-#include <mutex>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -37,18 +41,27 @@ namespace
     constexpr uint16_t PAD_L1 = 0x0400u;
     constexpr uint16_t PAD_R2 = 0x0200u;
     constexpr uint16_t PAD_L2 = 0x0100u;
+    // In padButtonNames() order (host_settings.h).
+    constexpr uint16_t kPadMasks[16] = {PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_CROSS, PAD_CIRCLE,
+                                        PAD_SQUARE, PAD_TRIANGLE, PAD_L1, PAD_R1, PAD_L2, PAD_R2,
+                                        PAD_START, PAD_SELECT, PAD_L3, PAD_R3};
 
     // Sticks in -1..1 and the D-pad, face, shoulder and stick buttons as PAD_* bits.
     struct GamepadInput
     {
         uint16_t pressed = 0u;
         float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+        bool guide = false;
+        ps2x::InputDevice kind = ps2x::InputDevice::Xbox;
     };
+
+    std::atomic<ps2x::InputDevice> g_lastDevice{ps2x::InputDevice::Keyboard};
+    std::atomic<bool> g_deviceUsed{false};
 
 #if defined(PS2X_HAS_SDL2)
     // Every attached game controller is open. The player's, g_controller, is the first to press
     // a button and stays theirs until it is disconnected; then the next press takes the pad, as
-    // on consoles. Only the pad thread changes them; g_rumbleMutex keeps g_controller open while
+    // on consoles. Only readGamepad changes them, under g_padMutex; g_rumbleMutex keeps g_controller open while
     // the game thread sets its motors.
     struct OpenController
     {
@@ -194,12 +207,23 @@ namespace
             g_vibration = !g_vibration;
             rumble(controller, g_vibration ? g_rumble : 0u);
         }
+        input.guide = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_GUIDE) != 0;
         auto axis = [&](SDL_GameControllerAxis which)
         { return std::max(-1.0f, SDL_GameControllerGetAxis(controller, which) / 32767.0f); };
         input.lx = axis(SDL_CONTROLLER_AXIS_LEFTX);
         input.ly = axis(SDL_CONTROLLER_AXIS_LEFTY);
         input.rx = axis(SDL_CONTROLLER_AXIS_RIGHTX);
         input.ry = axis(SDL_CONTROLLER_AXIS_RIGHTY);
+        switch (SDL_GameControllerGetType(controller))
+        {
+        case SDL_CONTROLLER_TYPE_PS3:
+        case SDL_CONTROLLER_TYPE_PS4:
+        case SDL_CONTROLLER_TYPE_PS5:
+            input.kind = ps2x::InputDevice::PlayStation;
+            break;
+        default:
+            break;
+        }
         static bool reported = false;
         if (!reported && input.pressed != 0u)
         {
@@ -230,6 +254,10 @@ namespace
         for (const auto &[button, mask] : kButtons)
             if (IsGamepadButtonDown(gamepad, button))
                 input.pressed |= mask;
+        input.guide = IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE);
+        const std::string name = GetGamepadName(gamepad);
+        if (name.find("PS") != std::string::npos || name.find("Dual") != std::string::npos)
+            input.kind = ps2x::InputDevice::PlayStation;
         input.lx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X);
         input.ly = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y);
         input.rx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X);
@@ -237,6 +265,22 @@ namespace
         return true;
     }
 #endif
+
+    // The game thread reads the pad while the game runs, the settings menu (window thread) also
+    // while it is paused: one read at a time, and the menu reuses a read a few milliseconds old.
+    std::mutex g_padMutex;
+    GamepadInput g_lastPad;
+    bool g_lastConnected = false;
+    std::chrono::steady_clock::time_point g_lastRead;
+
+    bool pollGamepad(GamepadInput &input)
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        g_lastConnected = readGamepad(input);
+        g_lastPad = input;
+        g_lastRead = std::chrono::steady_clock::now();
+        return g_lastConnected;
+    }
 }
 
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
@@ -257,9 +301,15 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
 
     // The player's gamepad and the keyboard both drive the DualShock 2, at any time.
     GamepadInput pad;
-    if (readGamepad(pad))
+    const bool gamepad = pollGamepad(pad);
+    bool gamepadUsed = false, keyboardUsed = false;
+    if (gamepad)
     {
-        clearBit(pad.pressed);
+        // Not while the settings menu has the pad: a button that closed it may still be held.
+        if (!ps2x::settingsMenuCapturesInput())
+            clearBit(pad.pressed);
+        gamepadUsed = pad.pressed != 0u || std::max({std::fabs(pad.lx), std::fabs(pad.ly), std::fabs(pad.rx),
+                                                     std::fabs(pad.ry)}) > 0.5f;
 
         // Radial dead zone, then the remaining range spread over 0..255.
         const float deadzone = ps2x::hostSettings().stickDeadzone;
@@ -281,9 +331,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     // settings menu has them.
     if (!ps2x::settingsMenuCapturesInput())
     {
-        static constexpr uint16_t kMasks[16] = {PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_CROSS, PAD_CIRCLE,
-                                                PAD_SQUARE, PAD_TRIANGLE, PAD_L1, PAD_R1, PAD_L2, PAD_R2,
-                                                PAD_START, PAD_SELECT, PAD_L3, PAD_R3};
         const bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
         // A wheel notch holds its binding for three polls, then leaves three released.
         static int wheelHeld = 0, wheelGap = 0, wheelDirection = 0;
@@ -311,13 +358,62 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                                   : input > 0                ? IsKeyDown(input)
                                                              : false;
                 if (down)
-                    clearBit(kMasks[button]);
+                {
+                    clearBit(kPadMasks[button]);
+                    keyboardUsed = true;
+                }
             }
     }
+
+    // Prompts follow the last device used; both at once keep the current one.
+    if (gamepadUsed != keyboardUsed)
+        ps2x::noteInputDevice(gamepadUsed ? pad.kind : ps2x::InputDevice::Keyboard);
+    else if (!g_deviceUsed && gamepad)
+        g_lastDevice = pad.kind;
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     return true;
+}
+
+ps2x::HostGamepad ps2x::readHostGamepad()
+{
+    GamepadInput pad;
+    HostGamepad out;
+    {
+        std::unique_lock<std::mutex> lock(g_padMutex);
+        if (std::chrono::steady_clock::now() - g_lastRead < std::chrono::milliseconds(15))
+            pad = g_lastPad, out.connected = g_lastConnected;
+        else
+        {
+            lock.unlock();
+            out.connected = pollGamepad(pad);
+        }
+    }
+    out.playStation = pad.kind == ps2x::InputDevice::PlayStation;
+    out.lx = pad.lx;
+    out.ly = pad.ly;
+    for (int i = 0; i < 16; ++i)
+        if (pad.pressed & kPadMasks[i])
+            out.buttons |= 1u << i;
+    if (pad.guide)
+        out.buttons |= 1u << kGuideButton;
+    return out;
+}
+
+void ps2x::noteInputDevice(InputDevice device)
+{
+    g_deviceUsed = true;
+    g_lastDevice = device;
+}
+
+ps2x::InputDevice ps2x::buttonPromptDevice()
+{
+    const std::string &prompts = hostSettings().buttonPrompts;
+    return prompts == "playstation" ? InputDevice::PlayStation
+           : prompts == "xbox"      ? InputDevice::Xbox
+           : prompts == "keyboard"  ? InputDevice::Keyboard
+                                    : g_lastDevice.load();
 }
 
 void ps2x::setGamepadRumble(bool small, uint8_t large)

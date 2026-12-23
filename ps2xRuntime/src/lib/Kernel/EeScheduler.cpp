@@ -11,6 +11,7 @@
 #include "runtime/ee_count.h"
 #include "runtime/vblank_rate.h"
 #include "runtime/host_sleep.h"
+#include "runtime/video_skip.h"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +53,24 @@ namespace
             ps2x::sleepPrecisely(deadline - now);
             lock.lock();
         }
+    }
+
+    // The context of the generated function the scheduler runs, null between them. At a
+    // checkpoint its pc is where the code goes next: the target of a backward branch.
+    R5900Context *g_runningContext = nullptr;
+
+    // A declared polling loop (ee_idle_loops.h) at the context's pc: one pass costs the EE
+    // cycles to the next event, at most one device batch.
+    uint32_t idleLoopCycles(uint8_t *rdram, const R5900Context *context, uint64_t eeCycle, uint64_t next,
+                            uint32_t cycles, uint32_t batch)
+    {
+        if (!context)
+            return cycles;
+        const ps2x::IdleCheck idle = ps2x::idleLoopAt(context->pc);
+        if (!idle || !idle(rdram, *context))
+            return cycles;
+        const uint64_t untilEvent = next == 0u ? batch : next > eeCycle ? next - eeCycle : 0u;
+        return static_cast<uint32_t>(std::clamp<uint64_t>(untilEvent, cycles, batch));
     }
 
     // BDR_WATCH_WORD=0xADDR[:0xVALUE]: after every dispatched guest function,
@@ -365,16 +384,20 @@ void EeScheduler::run()
     // The EE FPU and VU0 in macro mode round toward zero (as PCSX2 does by default); games
     // rely on it, Burnout's VU0 cosine rounds with 1.5 * 2^23 and jumped at a half turn.
     // They have no denormals either: on x86 DAZ reads a denormal operand as a zero of its
-    // sign, as the float helpers already do with theirs, and VU0 calls, which need DAZ,
-    // find MXCSR set instead of switching it twice each.
+    // sign and FTZ makes a denormal result one, as the float helpers already do with theirs
+    // (the EE's results are the same bits), and the translated VU0 programs, which need both,
+    // find MXCSR set instead of switching it twice each. The VU0 microcode turns FTZ off for
+    // its own run: it takes the underflow flag from denormal results.
     // Restored on the way out: the thread may run other host code afterwards (the tests do).
     struct RoundingGuard
     {
         int previous = std::fegetround();
 #if defined(_M_X64) || defined(__x86_64__)
         unsigned previousDaz = _MM_GET_DENORMALS_ZERO_MODE();
+        unsigned previousFtz = _MM_GET_FLUSH_ZERO_MODE();
         ~RoundingGuard()
         {
+            _MM_SET_FLUSH_ZERO_MODE(previousFtz);
             _MM_SET_DENORMALS_ZERO_MODE(previousDaz);
             std::fesetround(previous);
         }
@@ -385,6 +408,7 @@ void EeScheduler::run()
     std::fesetround(FE_TOWARDZERO);
 #if defined(_M_X64) || defined(__x86_64__)
     _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
     m_running.store(true, std::memory_order_release);
 
@@ -539,15 +563,10 @@ void EeScheduler::run()
         }
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
 
-        uint32_t dispatchCycles = kGuestDispatchCycles;
-        if (const ps2x::IdleCheck idle = ps2x::idleLoopAt(context.pc); idle && idle(m_rdram, context))
-        {
-            // A declared polling loop: skip to the next event, within one device batch.
-            const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
-            const uint64_t untilEvent = next == 0u ? kDeviceBatchCycles : next > m_eeCycle ? next - m_eeCycle : 0u;
-            dispatchCycles = static_cast<uint32_t>(
-                std::clamp<uint64_t>(untilEvent, kGuestDispatchCycles, kDeviceBatchCycles));
-        }
+        // A declared polling loop: skip to the next event, within one device batch.
+        const uint32_t dispatchCycles = idleLoopCycles(m_rdram, &context, m_eeCycle,
+                                                       m_nextDeadlineCycle.load(std::memory_order_acquire),
+                                                       kGuestDispatchCycles, kDeviceBatchCycles);
         if (checkpointDue(dispatchCycles))
         {
             continue;
@@ -564,7 +583,9 @@ void EeScheduler::run()
                 g_dispatchRecords[g_dispatchNext++ % kDispatchHistory] =
                     DispatchRecord{m_currentThreadId, context.pc, getRegU32(&context, 29), getRegU32(&context, 31)};
             }
+            g_runningContext = &context;
             function(m_rdram, &context, &m_runtime);
+            g_runningContext = nullptr;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
             // A runtime handler bound over a library function does the whole call and leaves pc
@@ -583,11 +604,13 @@ void EeScheduler::run()
         }
         catch (const EeDispatcherTransfer &)
         {
+            g_runningContext = nullptr;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
         catch (...)
         {
+            g_runningContext = nullptr;
             m_guestExecuting.store(false, std::memory_order_release);
             m_running.store(false, std::memory_order_release);
             publishSnapshot();
@@ -649,17 +672,28 @@ bool EeScheduler::hasGeneratedFunction(uint32_t address) noexcept
 namespace
 {
     // BDR_EE_CYCLE_SCALE=P charges P% of the cycles the generated code reports
-    // at its checkpoints (default 100). The recompiler charges a fixed 32
-    // cycles per backward branch whatever the loop length, so this is an
-    // experiment knob for EE timing, like an emulator's EE cycle rate.
-    // Read at start-up: a function-local static cost a thread-safe
-    // initialization check at every checkpoint.
-    const uint32_t g_eeCycleScalePercent = []
+    // at its checkpoints. The recompiler charges a fixed 32 cycles per backward
+    // branch whatever the loop length, so this is an experiment knob for EE
+    // timing, like an emulator's EE cycle rate. 0 when unset. Read at start-up:
+    // a function-local static cost a thread-safe initialization check at every
+    // checkpoint.
+    const uint32_t g_eeCycleScaleOverride = []
     {
         const char *value = std::getenv("BDR_EE_CYCLE_SCALE");
-        const long parsed = value ? std::strtol(value, nullptr, 10) : 100;
-        return static_cast<uint32_t>(std::clamp<long>(parsed, 1, 1000));
+        return value ? static_cast<uint32_t>(std::clamp<long>(std::strtol(value, nullptr, 10), 1, 1000)) : 0u;
     }();
+
+    // The percentage charged: the override, else 100 at the console's VBlank rate and 60 / rate
+    // percent above it (setVBlankRate), so that each VBlank holds as much EE work as a console
+    // frame. At R VBlanks a second a frame had 60 / R of it: Burnout's race at 360 drew 221
+    // frames for 361 VBlanks a second, its game thread waiting about half the time (E023).
+    std::atomic<uint32_t> g_eeCycleScalePercent{g_eeCycleScaleOverride ? g_eeCycleScaleOverride : 100u};
+
+    uint64_t scaledCycles(uint32_t cycles, uint32_t percent) noexcept
+    {
+        return percent == 100u ? std::max<uint64_t>(1u, cycles)
+                               : std::max<uint64_t>(1u, (static_cast<uint64_t>(cycles) * percent) / 100u);
+    }
 }
 
 #if defined(_MSC_VER)
@@ -702,15 +736,15 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     // Nearly always nothing is due and the whole path below only charges the cycles. That
     // case is tested first and done here without a call, so this function needs no stack
     // frame; anything else goes through the whole path, from its start.
-    if (g_eeCycleScalePercent == 100u)
     {
-        const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+        const uint64_t elapsed = scaledCycles(cycles, g_eeCycleScalePercent.load(std::memory_order_relaxed));
         const uint64_t cycle = m_eeCycle + elapsed;
         const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
         if (m_deviceCycleDebt + elapsed < kDeviceBatchCycles && m_pendingEeTimerInterrupts == 0u &&
             cycle < m_sliceEndCycle && (nextEventCycle == 0u || cycle < nextEventCycle) &&
             (!g_countRuns || (m_currentThreadId != 0 && m_currentThreadId == m_cachedThreadId)) &&
-            !m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire))
+            !m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire) &&
+            (!g_runningContext || !ps2x::idleLoopAt(g_runningContext->pc)))
         {
             m_eeCycle = cycle;
             if (g_countRuns) // a cached id always has its thread
@@ -729,8 +763,11 @@ __attribute__((noinline))
 #endif
 bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 {
-    const uint32_t percent = g_eeCycleScalePercent;
-    chargeCycles(percent == 100u ? cycles : std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(cycles) * percent) / 100u)));
+    // A backward branch inside a generated function to a declared polling loop: the pass costs
+    // what a dispatch to it costs (run). The scheduler's own dispatch runs with no context set.
+    cycles = idleLoopCycles(m_rdram, g_runningContext, m_eeCycle, m_nextDeadlineCycle.load(std::memory_order_acquire),
+                            cycles, kDeviceBatchCycles);
+    chargeCycles(static_cast<uint32_t>(scaledCycles(cycles, g_eeCycleScalePercent.load(std::memory_order_relaxed))));
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
@@ -776,6 +813,8 @@ namespace ps2x
     void setVBlankRate(uint32_t perSecond)
     {
         g_vblankRate.store(perSecond, std::memory_order_relaxed);
+        if (g_eeCycleScaleOverride == 0u)
+            g_eeCycleScalePercent.store(perSecond > 60u ? std::max(1u, 6000u / perSecond) : 100u, std::memory_order_relaxed);
     }
 
     uint32_t vblankRate()
@@ -2351,7 +2390,14 @@ void EeScheduler::processDueDeadlines()
                 const auto dropped = std::chrono::duration_cast<std::chrono::nanoseconds>((hostNow - period) - scheduled.hostDeadline);
                 if (g_countRuns && !deterministicTiming() && !m_fastForward &&
                     dropped > std::chrono::nanoseconds::zero() && dropped < kCountStallLimit)
-                    g_countLagCycles += hostDurationToEeCycles(std::min<std::chrono::nanoseconds>(dropped, 2 * period));
+                {
+                    const uint64_t lag = hostDurationToEeCycles(std::min<std::chrono::nanoseconds>(dropped, 2 * period));
+                    g_countLagCycles += lag;
+                    // The IOP runs through the lag too: on a console it never waits for the EE's frames.
+                    // Otherwise the SPU2 played at the emulated speed while the race kept its own, its
+                    // sound time-stretched and, below half speed, broken up (GitHub issue 14).
+                    m_runtime.advanceIopEeCycles(lag);
+                }
                 scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(pal),
                               base + period,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
@@ -2730,6 +2776,7 @@ namespace ps2x
 
 void EeScheduler::updateFastForward()
 {
+    ps2x::updateVideoSkip(m_rdram); // whether a video plays, for the skip hint
     if (deterministicTiming())
         return;
     // Work per frame: the host time between two VBlanks less what was spent waiting for the

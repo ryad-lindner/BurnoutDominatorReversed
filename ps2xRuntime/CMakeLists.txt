@@ -442,8 +442,11 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_save_state.cpp
     src/lib/host_audio.cpp
     src/lib/host_settings.cpp
+    src/lib/car_lights.cpp
     src/lib/disc_patches.cpp
+    src/lib/disc_read_ahead.cpp
     src/lib/settings_menu.cpp
+    src/lib/video_skip.cpp
     src/lib/post_filter.cpp
     src/lib/shared_frames.cpp
     src/lib/gs_worker.cpp
@@ -458,6 +461,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_capture.cpp
     src/lib/vu/ps2_vu1_cache.cpp
     src/lib/vu/ps2_vu1_program.cpp
+    src/lib/vu/ps2_vu1_native.cpp
     src/lib/games_database.cpp
 )
 
@@ -473,6 +477,13 @@ set_source_files_properties(
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     PROPERTIES UNITY_GROUP vu1)
+
+# Native VU1 programs (runtime/ps2_vu1_native.h) on x86-64: GCC and Clang compile only the
+# translations for SSE4.1 and FMA3 (below), so the rest of the runtime keeps its floating point.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(PS2X_VU_NATIVE_X86_64 ON)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_VU_NATIVE_X86_64=1)
+endif()
 
 set(PS2X_VU_AOT_IMAGES "" CACHE STRING "Local VU code images or block profiles to compile; never distributed")
 set(PS2X_VU_AOT_PAIR_IMAGES "" CACHE STRING "Additional local VU inputs to compile as reusable individual pairs")
@@ -552,16 +563,88 @@ if(PS2X_VU_PROGRAM_PROFILES)
     foreach(PROFILE ${PS2X_VU_PROGRAM_PROFILES})
         list(APPEND PS2X_VU_PROGRAM_LISTS "${PROFILE}/entries.txt")
     endforeach()
+    # Native VU1 programs (runtime/ps2_vu1_native.h), translated from the same code images:
+    # the ones the project's list names.
+    set(PS2X_VU_NATIVE_LIST "${CMAKE_CURRENT_SOURCE_DIR}/../data/vu_native_programs.txt" CACHE FILEPATH
+        "VU1 programs to translate to C++ (tools/translate_vu_programs.py); empty: none")
+    # No routine for the starts those programs run: the MSVC build requires AVX2 (ReleaseMode.cmake),
+    # so the translations always run there. Elsewhere a CPU without FMA3 runs the routines.
+    set(PS2X_VU_PROGRAM_NATIVE_ARGS)
+    if(MSVC AND PS2X_VU_NATIVE_X86_64 AND PS2X_VU_NATIVE_LIST)
+        set(PS2X_VU_PROGRAM_NATIVE_ARGS --native-programs "${PS2X_VU_NATIVE_LIST}")
+    endif()
     add_custom_command(
         OUTPUT "${PS2X_VU_PROGRAM_INCLUDE}" "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py"
                 --output "${PS2X_VU_PROGRAM_INCLUDE}" --shards ${PS2X_VU_PROGRAM_SHARDS}
-                --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS}
+                --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS} ${PS2X_VU_PROGRAM_NATIVE_ARGS}
                 ${PS2X_VU_PROGRAM_PROFILES}
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}
+                ${PS2X_VU_NATIVE_LIST}
         VERBATIM)
+    if(PS2X_VU_NATIVE_LIST)
+        # The table, then the translations in PS2X_VU_NATIVE_SHARDS files compiled in parallel. One
+        # file's memory grows with the programs in it: 16 files keep the longest programs apart.
+        set(PS2X_VU_NATIVE_SHARDS "16" CACHE STRING "Number of compilation units for the translated VU programs")
+        if(NOT PS2X_VU_NATIVE_SHARDS MATCHES "^[1-9][0-9]*$")
+            message(FATAL_ERROR "PS2X_VU_NATIVE_SHARDS must be a positive integer")
+        endif()
+        math(EXPR PS2X_VU_NATIVE_LAST_SHARD "${PS2X_VU_NATIVE_SHARDS} - 1")
+        set(PS2X_VU_NATIVE_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_native_programs.cpp")
+        set(PS2X_VU_NATIVE_SOURCES "${PS2X_VU_NATIVE_SOURCE}")
+        foreach(SHARD RANGE ${PS2X_VU_NATIVE_LAST_SHARD})
+            list(APPEND PS2X_VU_NATIVE_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_native_programs_${SHARD}.cpp")
+        endforeach()
+        add_custom_command(
+            OUTPUT ${PS2X_VU_NATIVE_SOURCES}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/translate_vu_programs.py"
+                    --programs "${PS2X_VU_NATIVE_LIST}" --output "${PS2X_VU_NATIVE_SOURCE}"
+                    --shards ${PS2X_VU_NATIVE_SHARDS} ${PS2X_VU_PROGRAM_PROFILES}
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/translate_vu_programs.py" "${PS2X_VU_NATIVE_LIST}"
+                    ${PS2X_VU_PROGRAM_LISTS}
+            VERBATIM)
+        set_source_files_properties(src/lib/vu/ps2_vu1_native.cpp PROPERTIES COMPILE_DEFINITIONS PS2X_VU_NATIVE_PROGRAMS=1)
+        # Exact VU arithmetic: no fast-math rewrites (x + 0 is not x when x is a denormal the
+        # VU reads as zero) and the rounding mode ps2_vu_native::run sets. MSVC leaves a function
+        # past its size limit unoptimized (C4883), one stack slot per value: GtIm3d's took 3 MiB.
+        if(MSVC)
+            set(PS2X_VU_NATIVE_FP_OPTIONS /fp:strict /d2OptimizeHugeFunctions)
+        else()
+            set(PS2X_VU_NATIVE_FP_OPTIONS -fno-fast-math -frounding-math -ffp-contract=off)
+            if(PS2X_VU_NATIVE_X86_64)
+                list(APPEND PS2X_VU_NATIVE_FP_OPTIONS -msse4.1 -mfma)
+            endif()
+        endif()
+        target_sources(ps2_runtime PRIVATE ${PS2X_VU_NATIVE_SOURCES})
+        set_source_files_properties(${PS2X_VU_NATIVE_SOURCES} PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION ON COMPILE_OPTIONS "${PS2X_VU_NATIVE_FP_OPTIONS}")
+        # MSVC takes up to 7.6 GB to compile one of these files; eight at once ran out of memory
+        # (GitHub issue 11). At most one per 8 GB of memory, 4 GB left to the system.
+        cmake_host_system_information(RESULT PS2X_MEMORY_MIB QUERY TOTAL_PHYSICAL_MEMORY)
+        math(EXPR PS2X_VU_NATIVE_JOBS_FOR_MEMORY "(${PS2X_MEMORY_MIB} - 4096) / 8192")
+        if(PS2X_VU_NATIVE_JOBS_FOR_MEMORY LESS 1)
+            set(PS2X_VU_NATIVE_JOBS_FOR_MEMORY 1)
+        endif()
+        set(PS2X_VU_NATIVE_COMPILE_JOBS "${PS2X_VU_NATIVE_JOBS_FOR_MEMORY}" CACHE STRING
+            "Translated VU programs compiled at once (default: one per 8 GB of memory)")
+        if(NOT PS2X_VU_NATIVE_COMPILE_JOBS MATCHES "^[1-9][0-9]*$")
+            message(FATAL_ERROR "PS2X_VU_NATIVE_COMPILE_JOBS must be a positive integer")
+        endif()
+        if(CMAKE_GENERATOR MATCHES "Ninja")
+            # A source file's pool needs CMake 4.2; older versions ignore it.
+            set_property(GLOBAL APPEND PROPERTY JOB_POOLS ps2_vu_native_compile=${PS2X_VU_NATIVE_COMPILE_JOBS})
+            set_property(SOURCE ${PS2X_VU_NATIVE_SOURCES} PROPERTY JOB_POOL_COMPILE ps2_vu_native_compile)
+        elseif(CMAKE_GENERATOR MATCHES "Visual Studio")
+            # MSBuild compiles files whose settings differ in separate batches, one after another.
+            foreach(SHARD RANGE ${PS2X_VU_NATIVE_LAST_SHARD})
+                math(EXPR PS2X_VU_NATIVE_GROUP "${SHARD} / ${PS2X_VU_NATIVE_COMPILE_JOBS}")
+                set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_native_programs_${SHARD}.cpp" APPEND PROPERTY
+                    COMPILE_DEFINITIONS PS2X_VU_NATIVE_GROUP=${PS2X_VU_NATIVE_GROUP})
+            endforeach()
+        endif()
+    endif()
     add_custom_target(ps2_vu_programs DEPENDS "${PS2X_VU_PROGRAM_INCLUDE}"
-                      "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES})
+                      "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES} ${PS2X_VU_NATIVE_SOURCES})
     add_dependencies(ps2_runtime ps2_vu_programs)
     # Visual Studio's clang-cl (component "C++ Clang Compiler for Windows") makes code of the
     # routines that runs about 5% faster than MSVC's: GS worker time in a race, same GIF output.

@@ -14,8 +14,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+
+import portable_toolchain
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "tools" / "project.py"
@@ -27,8 +30,9 @@ ISO_RECORD_NAME = "iso_verified.json"  # same record as project.verified_iso()
 GENERATORS = {18: "Visual Studio 18 2026", 17: "Visual Studio 17 2022"}
 GIB = 1024 ** 3
 EXTRACTION_BYTES = 4_700_000_000  # every file of the disc
-TRANSLATION_BYTES = 2 * GIB       # generated C++, about 51,000 files
+TRANSLATION_BYTES = 2 * GIB       # generated C++: about 13,500 files, 240 MB
 BUILD_BYTES = 10 * GIB            # tools, runtime and game build tree
+JOB_BYTES = 3 * GIB               # one compiler on the game's code (2.7 GB at most); CMake limits the VU programs'
 # Inputs that project.py generate records in generation.json. The source map
 # hash is kept in install-state.json: generation.json hashes the augmented map.
 RECORDED_INPUTS = ("elf_sha256", "ps2recomp_commit", "tool_sha256", "augmenter_sha256")
@@ -75,9 +79,30 @@ def read_json(path: Path) -> dict:
         raise SetupError(f"{path} cannot be read ({error}). Fix or delete this file, then run again.") from None
 
 
-def default_jobs(cpu_count: int | None) -> int:
-    # scripts/Invoke-MSBuild.ps1 accepts at most 64 jobs.
-    return min(cpu_count or 4, 64)
+def physical_memory() -> int | None:
+    """The machine's memory in bytes, None when it cannot be read."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                            "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                            "ullAvailExtendedVirtual")]
+            status = Status()
+            status.dwLength = ctypes.sizeof(status)
+            return status.ullTotalPhys if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def default_jobs(cpu_count: int | None, memory: int | None = None) -> int:
+    # project.py gives MSBuild at most 64 jobs. More jobs than the memory holds run out of it
+    # ("compiler is out of heap space", GitHub issue 11).
+    jobs = min(cpu_count or 4, 64)
+    return max(1, min(jobs, memory // JOB_BYTES)) if memory else jobs
 
 
 # --- Work directory ---------------------------------------------------------
@@ -128,17 +153,6 @@ def find_visual_studio() -> tuple[int, Path] | None:
     if not instances:
         return None
     return int(instances[0]["installationVersion"].split(".")[0]), Path(instances[0]["installationPath"])
-
-
-def find_pwsh() -> Path | None:
-    found = shutil.which("pwsh")
-    if found:
-        return Path(found)
-    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", "")):
-        candidate = Path(base) / "PowerShell" / "7" / "pwsh.exe" if base else None
-        if candidate and candidate.is_file():
-            return candidate
-    return None
 
 
 def cache_entry(build_dir: Path, key: str) -> str | None:
@@ -231,22 +245,41 @@ def install_hint(role: str, os_release: str | None = None, platform: str = sys.p
     return f"{name}: {command} {packages[role]}"
 
 
-def check_prerequisites(work: Path, build_dir: Path, needed: int) -> dict:
+def choose_compiler(studio: bool, ready: bool, tree: bool, tree_portable: bool) -> tuple[bool, bool]:
+    """(use the downloaded compiler, start the build tree over). Visual Studio when it is installed, as before;
+    the downloaded one without it, or while a build tree made with it is there. A tree made with the other one
+    is started over: CMake keeps a tree's generator and compiler."""
+    portable = (tree_portable and ready) or not studio
+    return portable, tree and (portable != tree_portable or (portable and not ready))
+
+
+def check_prerequisites(work: Path, build_dir: Path, needed: int, download_compiler: bool = False) -> dict:
     """Return the CMake executable and generator options, or raise with what to install."""
     windows = os.name == "nt"
     problems = []
+    compiler_missing = False
     if sys.version_info < (3, 11):
         problems.append("Python 3.11 or later: in a terminal, type  winget install Python.Python.3.12"
                         if windows else "Python 3.11 or later.")
     if not shutil.which("git"):
         problems.append("Git, which downloads the dependencies and the updates: in a terminal, type  "
                         "winget install Git.Git" if windows else f"Git ({install_hint('git')}).")
-    toolchain = {"cmake": cached_cmake(build_dir), "generator": [], "path": []}
+    toolchain = {"cmake": cached_cmake(build_dir), "generator": [], "path": [], "portable": None, "fresh": False}
     if windows:
         studio = find_visual_studio()
-        if not studio or studio[0] not in GENERATORS:
-            problems.append("Visual Studio 2026 (or 2022) Community with the "
-                            "\"Desktop development with C++\" workload: https://visualstudio.microsoft.com/downloads/")
+        studio = studio if studio and studio[0] in GENERATORS else None
+        folder, ready = work / "toolchain", portable_toolchain.ready(work / "toolchain")
+        made_by = cache_entry(build_dir, "CMAKE_COMMAND")  # the CMake that configured the build tree
+        portable, toolchain["fresh"] = choose_compiler(bool(studio), ready, made_by is not None,
+                                                       made_by is not None and folder.resolve() in Path(made_by).resolve().parents)
+        if toolchain["fresh"]:
+            toolchain["cmake"] = None
+        if portable and (ready or download_compiler):
+            toolchain.update(portable=folder, cmake=str(folder / "cmake" / "bin" / "cmake.exe"),
+                             generator=["--generator", "Ninja"])
+            needed += 0 if ready else portable_toolchain.DISK_BYTES
+        elif portable:
+            compiler_missing = True
         else:
             major, location = studio
             if not toolchain["cmake"]:
@@ -255,11 +288,6 @@ def check_prerequisites(work: Path, build_dir: Path, needed: int) -> dict:
                 if not toolchain["cmake"]:
                     problems.append("CMake: tick \"C++ CMake tools for Windows\" in the Visual Studio Installer.")
             toolchain["generator"] = ["--generator", GENERATORS[major], "--arch", "x64"]
-        pwsh = find_pwsh()
-        if not pwsh:
-            problems.append("PowerShell 7: in a terminal, type  winget install Microsoft.PowerShell")
-        else:
-            toolchain["path"].append(str(pwsh.parent))
     else:
         if not toolchain["cmake"]:
             toolchain["cmake"] = shutil.which("cmake")
@@ -277,17 +305,43 @@ def check_prerequisites(work: Path, build_dir: Path, needed: int) -> dict:
             elif subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode:
                 print("Warning: SDL2 development files not found, gamepads will not work, keyboard only "
                       f"({install_hint('sdl2')}).", file=sys.stderr)
-    if cache_entry(build_dir, "CMAKE_GENERATOR"):
+    if cache_entry(build_dir, "CMAKE_GENERATOR") and not toolchain["fresh"]:
         # An existing build tree keeps its generator; CMake rejects a different one.
         toolchain["generator"] = []
     free = shutil.disk_usage(existing_parent(work)).free
     if free < needed:
         problems.append(f"At least {needed / GIB:.0f} GB free for {work} "
                         f"({free / GIB:.1f} GB left). Free some space or choose another drive with --work-dir.")
-    if problems:
-        raise SetupError("Missing:\n  - " + "\n  - ".join(problems)
-                         + "\nInstall them, close and reopen the terminal, then run the same command again.")
+    if problems or compiler_missing:
+        listed = problems + [COMPILER_HINT.format(folder=work / "toolchain")] * compiler_missing
+        error = SetupError("Missing:\n  - " + "\n  - ".join(listed)
+                           + "\nInstall them, close and reopen the terminal, then run the same command again.")
+        error.problems = problems  # for the launcher, which has no terminal to reopen
+        error.compiler = compiler_missing  # the launcher offers the download itself
+        raise error
     return toolchain
+
+
+COMPILER_HINT = (f"The C++ compiler. Run the same command with --download-compiler to download Microsoft's C++ Build "
+                 f"Tools, CMake and Ninja into {{folder}} (about {portable_toolchain.DOWNLOAD_MB} MB, nothing installed on "
+                 "the system; you accept Microsoft's licence terms for the Build Tools, which the launcher and "
+                 "Installer.bat show). Or install Visual Studio 2026 or 2022 (Community or Build Tools) with the "
+                 "\"Desktop development with C++\" workload, from https://visualstudio.microsoft.com/downloads/")
+
+
+def accept_licence(folder: Path) -> bool:
+    """In a terminal: offer the download, with Microsoft's licence terms, and return the answer."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    try:
+        terms = portable_toolchain.licence()
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        raise SetupError(f"Microsoft's servers could not be reached ({error}). Check the connection and run again.") from None
+    print(f"\nNo C++ compiler was found. The installer can download Microsoft's C++ Build Tools, CMake and Ninja "
+          f"into {folder} (about {portable_toolchain.DOWNLOAD_MB} MB). Nothing is installed on the system; "
+          f"deleting the folder removes them.\nMicrosoft's licence terms: {terms}\n"
+          "Or install Visual Studio 2026 or 2022 with \"Desktop development with C++\" yourself.", flush=True)
+    return input("Accept the licence terms and download them? [y/N] ").strip().lower() in ("y", "yes")
 
 
 # --- Disc -------------------------------------------------------------------
@@ -311,7 +365,7 @@ def recorded_iso(local: Path) -> Path | None:
 
 def iso_hint(windows: bool) -> str:
     if windows:
-        return ("Drop your ISO file onto Installer.bat, or type  "
+        return ("Choose it in the launcher (Launcher.bat), drop it onto Installer.bat, or type  "
                 'python tools\\install.py --iso "D:\\path\\to\\the game.iso"')
     return 'Give it with  python3 tools/install.py --iso "/path/to/the game.iso"'
 
@@ -408,7 +462,11 @@ def remove_inside(path: Path, work: Path) -> None:
     resolved = path.resolve()
     if work.resolve() not in resolved.parents or resolved != path.parent.resolve() / path.name or not resolved.is_dir():
         raise SetupError(f"Deletion refused: {path} is not a folder inside the work directory {work}.")
-    shutil.rmtree(resolved)
+
+    def writable(remove, name, _error):  # Git keeps its objects read-only (build/_deps/*/.git)
+        os.chmod(name, stat.S_IWRITE)
+        remove(name)
+    shutil.rmtree(resolved, **{"onexc" if sys.version_info >= (3, 12) else "onerror": writable})
 
 
 def prune_backups(backups: Path, work: Path, keep: int = 1) -> list[Path]:
@@ -435,10 +493,44 @@ def find_recompiler(build_dir: Path) -> Path | None:
 
 def find_game(build_dir: Path) -> Path | None:
     for candidate in (build_dir / "ps2xRuntime" / "Release" / "burnout_dominator.exe",
+                      build_dir / "ps2xRuntime" / "burnout_dominator.exe",  # Ninja, the downloaded compiler
                       build_dir / "ps2xRuntime" / "burnout_dominator"):
         if candidate.is_file():
             return candidate
     return None
+
+
+def purge(work: Path) -> None:
+    """Free the space only building needs: the translated C++, the backups of earlier translations and the build
+    tree, except the game and the libraries next to it. The game stays playable; the next installation or update
+    translates and builds it all again."""
+    build = work / "build"
+    game = find_game(build)
+    # The runner keeps saves in <work>/local/saves; mc0 and mc1 are the runtime's fallback memory cards, kept in case.
+    keep = {game, game.parent / "mc0", game.parent / "mc1",
+            *(p for p in game.parent.iterdir() if p.suffix.lower() in (".dll", ".dylib") or ".so" in p.suffixes)} if game else set()
+
+    def prune(folder: Path) -> None:
+        for entry in folder.iterdir():
+            if entry in keep:
+                continue
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+            elif any(entry in path.parents for path in keep):
+                prune(entry)
+            else:
+                remove_inside(entry, work)
+
+    before = shutil.disk_usage(existing_parent(work)).free
+    for folder in (work / "generated", work / "local" / "backups"):
+        if folder.is_dir():
+            say(f"Deleting {folder}")
+            remove_inside(folder, work)
+    if build.is_dir():
+        say(f"Deleting {build}" + (f", except the game and its libraries in {game.parent}" if game else ""))
+        prune(build)
+    freed = max(shutil.disk_usage(existing_parent(work)).free - before, 0)
+    say(f"{freed / GIB:.1f} GB freed. The game stays playable; the next update translates and builds it all again.")
 
 
 def project(env: dict, *arguments: str) -> None:
@@ -449,10 +541,13 @@ def project(env: dict, *arguments: str) -> None:
 
 
 def final_message(windows: bool) -> list[str]:
-    launch = ("To start the game: double-click Play.bat (or type  python tools\\project.py run)."
-              if windows else "To start the game: ./play.sh (or type  python3 tools/project.py run).")
-    return [launch,
-            "Keep the ISO where it is: the game reads it at every launch."]
+    if os.environ.get("BDR_PORTABLE"):
+        launch = "To start the game: Play, in the launcher."
+    elif windows:
+        launch = "To start the game: Play in the launcher (Launcher.bat), or double-click Play.bat."
+    else:
+        launch = "To start the game: python3 tools/launcher.py, or python3 tools/project.py run"
+    return [launch, "Keep the ISO where it is: the game reads it at every launch."]
 
 
 # --- Main -------------------------------------------------------------------
@@ -466,7 +561,13 @@ def setup(args: argparse.Namespace) -> int:
     say(f"Work directory: {work}")
     lock = read_json(ROOT / "project.json")
     disc = disc_state(local, lock)
-    toolchain = check_prerequisites(work, build_dir, required_space(disc == "ok", find_game(build_dir) is not None))
+    needed = required_space(disc == "ok", find_game(build_dir) is not None and (build_dir / "CMakeCache.txt").is_file())
+    try:
+        toolchain = check_prerequisites(work, build_dir, needed, args.download_compiler)
+    except SetupError as error:
+        if not getattr(error, "compiler", False) or error.problems or args.check or not accept_licence(work / "toolchain"):
+            raise
+        toolchain = check_prerequisites(work, build_dir, needed, download_compiler=True)
     if args.check:
         say("All prerequisites are present.")
         return 0
@@ -476,6 +577,22 @@ def setup(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join(toolchain["path"] + [env.get("PATH", "")])
     env["BDR_WORK_DIR"] = str(work)
+    if toolchain["fresh"]:
+        say("The build was made with another C++ compiler: building everything again")
+        remove_inside(build_dir, work)
+    if toolchain["portable"]:
+        folder = toolchain["portable"]
+        if not portable_toolchain.ready(folder):
+            say(f"Downloading Microsoft's C++ Build Tools, CMake and Ninja into {folder} "
+                f"(about {portable_toolchain.DOWNLOAD_MB} MB, a few minutes)")
+            if folder.exists():
+                remove_inside(folder, work)  # an interrupted download
+            try:
+                portable_toolchain.download(folder, say=lambda text: print("  " + text, flush=True))
+            except (OSError, ValueError, KeyError, StopIteration) as error:
+                raise SetupError(f"The C++ Build Tools could not be downloaded: {error}\nRun the same command again "
+                                 "to try again.") from None
+        env.update(portable_toolchain.environment(folder, env["PATH"]))
     cmake = ["--cmake", toolchain["cmake"]]
 
     known_iso = recorded_iso(local)
@@ -502,10 +619,11 @@ def setup(args: argparse.Namespace) -> int:
         say("Configuring the tools (downloading dependencies)")
         project(env, "configure", *cmake, *toolchain["generator"])
         toolchain["generator"] = []
-    # Always built: after an update, only the changed sources are compiled again.
-    say("Building the tools and the tests (10 to 30 minutes the first time)" if not recompiler
-        else "Updating the tools (only changed files are rebuilt)")
-    project(env, "build", *cmake, "--jobs", str(args.jobs))
+    # Always built: after an update, only the changed sources are compiled again. Only the
+    # translator: the tests would compile the runtime once more, for a GS backend the game does not use.
+    say("Building the translator (a few minutes the first time)" if not recompiler
+        else "Updating the translator (only changed files are rebuilt)")
+    project(env, "build", *cmake, "--target", "ps2_recomp", "--jobs", str(args.jobs))
     recompiler = find_recompiler(build_dir)
     if not recompiler:
         raise SetupError(f"ps2_recomp not found in {build_dir} after the build.")
@@ -528,6 +646,10 @@ def setup(args: argparse.Namespace) -> int:
     say("Building the game (10 to 60 minutes depending on the processor)")
     project(env, "configure", "--game", *cmake, *toolchain["generator"])
     project(env, "build", "--game", *cmake, "--jobs", str(args.jobs))
+    if toolchain["portable"]:
+        # Visual Studio puts the C++ runtime in Windows; here the game and FFmpeg's DLLs find it next to them.
+        for dll in portable_toolchain.runtime_dlls(toolchain["portable"]):
+            shutil.copy2(dll, find_game(build_dir).parent)
     say("Installation finished.")
     print("\n".join(final_message(windows)))
     return 0
@@ -541,12 +663,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--function-map", type=Path,
                         help="Ghidra function map (default: <work>/local/analysis/ghidra/functions.ee.csv "
                              "if present, else data/functions.ee.csv)")
-    parser.add_argument("--jobs", type=int, default=default_jobs(os.cpu_count()),
-                        help="Parallel compile jobs (default: processor count, at most 64)")
+    parser.add_argument("--jobs", type=int, default=default_jobs(os.cpu_count(), physical_memory()),
+                        help="Parallel compile jobs (default: processor count, at most 64 and one per 3 GB of memory)")
     parser.add_argument("--regenerate", action="store_true", help="Translate the game again even if nothing changed")
     parser.add_argument("--check", action="store_true", help="Only check the prerequisites")
+    parser.add_argument("--download-compiler", action="store_true",
+                        help="Windows without Visual Studio: download Microsoft's C++ Build Tools, CMake and Ninja into "
+                             "<work>/toolchain, accepting Microsoft's licence terms for the Build Tools")
+    parser.add_argument("--purge", action="store_true",
+                        help="Delete the translated code and the build files to free disk space; the game stays playable "
+                             "and the next update translates and builds it all again")
     args = parser.parse_args(argv)
     try:
+        if args.purge:
+            purge(choose_work_dir(args.work_dir, dict(os.environ), ROOT, Path.home())[0])
+            return 0
         return setup(args)
     except KeyboardInterrupt:
         print("\nInstallation interrupted. Run the same command again to resume.", file=sys.stderr)

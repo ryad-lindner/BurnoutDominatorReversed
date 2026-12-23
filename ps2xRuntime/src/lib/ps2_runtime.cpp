@@ -31,6 +31,7 @@
 #include "runtime/host_sleep.h"
 #include "runtime/host_window.h"
 #include "runtime/wayland_surface.h"
+#include "runtime/video_skip.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -464,12 +465,14 @@ static Texture2D UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth,
     uint32_t displayFbp = 0u;
     uint32_t sourceFbp = 0u;
     bool usedPreferredDisplaySource = false;
+    std::shared_ptr<const uint8_t> view; // a frame read back by paraLLEl-GS, uploaded from its buffer
     if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
                                                    width,
                                                    height,
                                                    &displayFbp,
                                                    &sourceFbp,
-                                                   &usedPreferredDisplaySource))
+                                                   &usedPreferredDisplaySource,
+                                                   &view))
     {
         if (s_shared.id != 0) // no new frame: the shared one stays
         {
@@ -514,10 +517,10 @@ static Texture2D UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth,
     s_lastWidth = width;
     s_lastHeight = height;
 
-    if (width != 0u && height != 0u && s_scratch.size() >= size_t(width) * height * 4u)
+    if (width != 0u && height != 0u && (view || s_scratch.size() >= size_t(width) * height * 4u))
     {
         EnsureFrameTexture(tex, width, height);
-        UpdateTexture(tex, s_scratch.data());
+        UpdateTexture(tex, view ? view.get() : s_scratch.data());
     }
     outWidth = width;
     outHeight = height;
@@ -3047,11 +3050,10 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        // The PS2 scans 640x512 out to a 4:3 (or, with in-game widescreen, 16:9) television.
-        const std::string &aspectSetting = ps2x::hostSettings().aspect;
-        const float aspect = aspectSetting == "16:9" ? 16.0f / 9.0f
-                             : aspectSetting == "stretch" ? screenWidth / std::max(1.0f, screenHeight)
-                                                          : 4.0f / 3.0f;
+        // The PS2 scans 640x512 out to a 4:3 (or, with in-game widescreen, 16:9) television: the
+        // shape the game draws (settings_menu.h), whatever the setting says until its next start.
+        const float aspect = ps2x::hostSettings().aspect == "stretch" ? screenWidth / std::max(1.0f, screenHeight)
+                                                                       : ps2x::pictureAspect();
         const float dstWidth = std::min(screenWidth, screenHeight * aspect);
         const float dstHeight = dstWidth / aspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, picture.flipped ? -srcHeight : srcHeight};
@@ -3065,6 +3067,7 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
         BeginBlendMode(BLEND_CUSTOM);
         DrawTexturePro(picture.texture, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         EndBlendMode();
+        ps2x::drawVideoSkipHint();
         ps2x::drawSettingsOverlay(framesShown);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {

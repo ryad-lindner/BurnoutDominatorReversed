@@ -7,10 +7,10 @@
 #include "ps2x/state_archive.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/adaptive_resolution.h"
 #include "runtime/host_settings.h"
 #include "runtime/shared_frames.h"
 #include "runtime/ps2_memory.h"
-#include "runtime/transfer_buffers.h"
 #include "runtime/vblank_rate.h"
 #include "ps2_log.h"
 #include "gs_interface.hpp"
@@ -19,17 +19,25 @@
 #include "thread_id.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#include <string>
+#include <utility>
 
 namespace ParallelGS
 {
-    extern bool bdr_smooth_ui_sprites; // patched into gs_interface.cpp
+    extern bool bdr_smooth_ui; // patched into gs_interface.cpp
 }
 
 namespace
@@ -130,7 +138,8 @@ namespace
             Util::register_thread_index(0);
             if (!Vulkan::Context::init_loader(nullptr))
                 throw std::runtime_error("Vulkan loader unavailable");
-            context.set_num_thread_indices(1);
+            // Two recording threads: GsSubmit (index 0) and paraLLEl-GS's render thread (index 1).
+            context.set_num_thread_indices(2);
             if (!context.init_instance_and_device(nullptr, 0, nullptr, 0,
                                                   Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
                                                       Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
@@ -146,7 +155,7 @@ namespace
         }
     };
 
-    class ParallelBackend final : public GSRasterBackend, private ParallelGS::SignalInterface
+    class ParallelBackend final : public GSRasterBackend, public GSDeferredReadback, private ParallelGS::SignalInterface
     {
         // Every GSInterface and Device call is serialized, presentation included.
         mutable std::recursive_mutex mutex;
@@ -164,13 +173,23 @@ namespace
         // judders a second in a race.
         struct Readback
         {
-            Vulkan::BufferHandle buffer;
+            std::shared_ptr<Vulkan::BufferHandle> buffer; // from readbackBuffers
             Vulkan::Fence fence;
             uint32_t width = 0, height = 0;
             bool pending = false;
         };
         Readback readbacks[2];
         unsigned readbackIndex = 0;
+        // A frame read back refers to its buffer (PresentationFrame::view) instead of a copy of it,
+        // and holds it: the frontend while the frame is the one shown, the window while it uploads
+        // it. A buffer is written again once nothing else holds it, so three or four take turns.
+        // (The copy took the GS worker about 1 ms a frame at 16 samples a pixel and high resolution,
+        // a 21 MB frame, and the window copied it once more before its upload.)
+        std::vector<std::shared_ptr<Vulkan::BufferHandle>> readbackBuffers;
+        // At the console's rate the caller may finish the readback itself (GSDeferredReadback):
+        // GsSubmit waited about 8% of a frame for the GPU on a 2-CU iGPU.
+        bool deferred = false;
+        int deferredReadback = -1;
         // Frames shared with the window instead (runtime/shared_frames.h): an image a slot, and
         // the last frame's copy, which the next Present waits for as it would for a readback.
         bool shareFrames = false;
@@ -359,6 +378,105 @@ namespace
             return false;
         }
 
+        // BDR_PGS_TIMESTAMPS=1: GPU milliseconds a frame of each paraLLEl-GS pass type, every 300 frames.
+        void printGpuTimes()
+        {
+            static constexpr const char *names[] = {"sync", "copy", "palette", "upload", "setup", "binning", "shading", "readback", "vsync"};
+            static_assert(std::size(names) == size_t(ParallelGS::TimestampType::Count));
+            static double last[std::size(names)] = {};
+            static unsigned frames = 0;
+            if (++frames < 300)
+                return;
+            std::string line = "[pgs-gpu] ms a frame:";
+            double total = 0.0;
+            for (size_t i = 0; i < std::size(names); ++i)
+            {
+                const double now = gs.get_accumulated_timestamps(ParallelGS::TimestampType(i));
+                const double ms = (now - last[i]) * 1000.0 / frames;
+                last[i] = now;
+                total += ms;
+                char part[48];
+                std::snprintf(part, sizeof(part), " %s %.3f", names[i], ms);
+                line += part;
+            }
+            std::printf("%s, total %.3f\n", line.c_str(), total);
+            frames = 0;
+        }
+
+        // The picture's samples a pixel and scan-out resolution.
+        struct Quality
+        {
+            int samples = 1;
+            bool highResolution = false;
+            bool operator==(const Quality &other) const { return samples == other.samples && highResolution == other.highResolution; }
+        };
+        bool timestampsOn = false;
+        unsigned presents = 0;
+        unsigned adaptiveFrames = 0, adaptiveTimedFrames = 0; // frames in the measuring window, and those timed
+        ps2x::AdaptiveResolution adaptive;
+        Quality adaptiveFrom;                                    // the player's choice the steps go down from
+        std::chrono::steady_clock::time_point adaptiveSince = {}; // start of the measuring window
+        double adaptiveGpuSeconds = 0.0;                          // GPU time accumulated at its start
+
+        double gpuSeconds() const
+        {
+            // BDR_ADAPTIVE_GPU_SCALE=N counts the GPU time N times: a GPU N times slower, for tests.
+            static const double scale = [] {
+                const char *value = std::getenv("BDR_ADAPTIVE_GPU_SCALE");
+                const double n = value ? std::atof(value) : 0.0;
+                return n > 0.0 ? n : 1.0;
+            }();
+            double total = 0.0;
+            for (int type = 0; type < int(ParallelGS::TimestampType::Count); ++type)
+                total += gs.get_accumulated_timestamps(ParallelGS::TimestampType(type));
+            return total * scale;
+        }
+
+        // The player's resolution, or with adaptive_resolution a step below it while the GPU cannot
+        // keep up: 4x (16 samples) or 2x with 8 to 2x with 4, then to the PS2's with one sample.
+        Quality chooseQuality(const ps2x::HostSettings &settings)
+        {
+            const Quality chosen{settings.superSampling, settings.highResolution};
+            if (!settings.adaptiveResolution || !vulkan.device.get_gpu_properties().limits.timestampComputeAndGraphics)
+            {
+                adaptiveSince = {};
+                ps2x::g_adaptiveResolutionStep = 0;
+                return chosen;
+            }
+            Quality steps[3] = {chosen};
+            int count = 0;
+            if (chosen.highResolution && chosen.samples > 4)
+                steps[++count] = Quality{4, true};
+            if (chosen.samples > 1)
+                steps[++count] = Quality{1, false};
+            const auto now = std::chrono::steady_clock::now();
+            if (!(chosen == adaptiveFrom) || adaptiveSince == std::chrono::steady_clock::time_point{})
+            {
+                adaptive = {};
+                adaptiveFrom = chosen;
+                adaptiveSince = now;
+                adaptiveGpuSeconds = gpuSeconds();
+                adaptiveFrames = adaptiveTimedFrames = 0;
+            }
+            else if (now - adaptiveSince >= std::chrono::seconds(1) && adaptiveTimedFrames > 0)
+            {
+                // The timed frames stand for all of them.
+                const double gpu = gpuSeconds(), wall = std::chrono::duration<double>(now - adaptiveSince).count();
+                const double busy = (gpu - adaptiveGpuSeconds) * adaptiveFrames / adaptiveTimedFrames;
+                const int before = adaptive.step();
+                if (adaptive.update(busy, wall, count) != before)
+                    std::printf("[gs] adaptive resolution: %d sample%s a pixel%s (GPU busy %d%% of the last second)\n",
+                                steps[adaptive.step()].samples, steps[adaptive.step()].samples > 1 ? "s" : "",
+                                steps[adaptive.step()].highResolution ? ", high resolution" : "",
+                                int(100.0 * busy / wall + 0.5));
+                adaptiveSince = now;
+                adaptiveGpuSeconds = gpu;
+                adaptiveFrames = adaptiveTimedFrames = 0;
+            }
+            ps2x::g_adaptiveResolutionStep = adaptive.step();
+            return steps[adaptive.step()];
+        }
+
     public:
         explicit ParallelBackend(GSRegisters &registers) : priv(registers)
         {
@@ -391,6 +509,7 @@ namespace
         {
             Lock lock(mutex);
             gs.flush();
+            gs.finish_render_thread();
             vulkan.device.wait_idle();
         }
 
@@ -413,6 +532,7 @@ namespace
         {
             Lock lock(mutex);
             gs.flush();
+            gs.finish_render_thread();
             vulkan.device.wait_idle();
             gs.reset_context_state();
             bitblt = trxreg = transferBytes = uploadedBytes = uploadTailSize = 0;
@@ -516,6 +636,7 @@ namespace
             if (reason == GSSyncReason::Reset)
             {
                 gs.flush();
+                gs.finish_render_thread();
                 vulkan.device.wait_idle();
             }
             // VRAM maps and the transfer FIFO wait for their own readbacks.
@@ -526,12 +647,33 @@ namespace
             Lock lock(mutex);
             traceCall('P', 0, reinterpret_cast<const uint8_t *>(&request), sizeof(request));
             gs.flush();
-            if (const int samples = ps2x::hostSettings().superSampling; samples != superSampling)
+            const ps2x::HostSettings &settings = ps2x::hostSettings();
+            // paraLLEl-GS times its passes only while something reads the times, and for
+            // adaptive_resolution one frame in four: each timestamp is driver work on this thread
+            // (timing every frame cost it 6% in a race). Granite returns no query on a GPU without
+            // timestamps.
+            static const bool gpuTimes = [] { const char *v = std::getenv("BDR_PGS_TIMESTAMPS"); return v && *v && *v != '0'; }();
+            const bool timed = (settings.adaptiveResolution || gpuTimes) &&
+                               vulkan.device.get_gpu_properties().limits.timestampComputeAndGraphics;
+            const bool timestamps = timed && (gpuTimes || presents++ % 4 == 0);
+            adaptiveFrames += timed;
+            adaptiveTimedFrames += timestamps;
+            if (timestamps != timestampsOn)
             {
-                gs.set_super_sampling_rate(ParallelGS::SuperSampling(samples), true, true);
-                superSampling = samples;
+                ParallelGS::DebugMode mode;
+                mode.timestamps = timestamps;
+                gs.set_debug_mode(mode);
+                timestampsOn = timestamps;
             }
-            ParallelGS::bdr_smooth_ui_sprites = ps2x::hostSettings().hudSmoothing; // see ParallelGSPatches.cmake
+            const Quality quality = chooseQuality(settings);
+            if (quality.samples != superSampling)
+            {
+                gs.set_super_sampling_rate(ParallelGS::SuperSampling(quality.samples), true, true);
+                superSampling = quality.samples;
+            }
+            // See parallel-gs/gs_interface.cpp ("HUD smoothing"). Only when the samples make a higher resolution: at the
+            // PS2's own, averaging them would just blur the art.
+            ParallelGS::bdr_smooth_ui = settings.hudSmoothing && quality.highResolution && quality.samples >= 4;
             auto &p = gs.get_priv_register_state();
             p.qwords_lo[0] = request.pmode;
             p.qwords_lo[2] = priv.smode1;
@@ -553,7 +695,7 @@ namespace
             // the super samples.
             info.force_progressive = ps2x::hostSettings().progressiveScan;
             info.anti_blur = ps2x::hostSettings().progressiveScan;
-            info.high_resolution_scanout = ps2x::hostSettings().highResolution;
+            info.high_resolution_scanout = quality.highResolution;
             if (std::getenv("BDR_PGS_TRACE"))
                 std::printf("[pgs-present] pmode=%llx smode1=%llx smode2=%llx dispfb1=%llx display1=%llx dispfb2=%llx display2=%llx bg=%llx\n",
                             (unsigned long long)request.pmode, (unsigned long long)priv.smode1, (unsigned long long)request.smode2,
@@ -584,6 +726,8 @@ namespace
                 }
             }
             const ParallelGS::ScanoutResult scanout = gs.vsync(info);
+            if (gpuTimes && timestampsOn)
+                printGpuTimes();
             if (!scanout.image || scanout.image->get_format() != VK_FORMAT_R8G8B8A8_UNORM)
                 return {};
             if (const int slot = shareFrames ? ps2x::shared_frames::beginFrame() : -1; slot >= 0)
@@ -593,33 +737,13 @@ namespace
             const uint32_t height = scanout.image->get_height();
             const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
             auto &device = vulkan.device;
-            // The frontend gives its previous frame's buffer back: a new one of 1 to 5 MiB
-            // a frame mapped fresh pages, and freeing it unmapped them on the GS worker.
-            PresentationFrame frame;
-            const auto copyOut = [&](Readback &ready) {
-                ready.fence->wait();
-                ready.pending = false;
-                frame.width = ready.width;
-                frame.height = ready.height;
-                const size_t readyBytes = size_t(ready.width) * ready.height * 4;
-                frame.pixels = ps2x::takeTransferBuffer(readyBytes);
-                const auto *mapped = static_cast<const uint8_t *>(device.map_host_buffer(*ready.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
-                // A plain copy, alpha included: the window draws frames opaque and frame dumps set it.
-                frame.pixels.assign(mapped, mapped + readyBytes);
-                device.unmap_host_buffer(*ready.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
-            };
+            const unsigned submitted = readbackIndex;
             Readback &current = readbacks[readbackIndex];
-            if (!current.buffer || current.buffer->get_create_info().size != bytes)
-            {
-                Vulkan::BufferCreateInfo info{};
-                info.domain = Vulkan::BufferDomain::CachedHost;
-                info.size = bytes;
-                info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                current.buffer = device.create_buffer(info);
-            }
+            current.buffer.reset(); // the previous frame's here, free unless a frame holds it
+            current.buffer = freeReadbackBuffer(bytes);
 
             auto cmd = device.request_command_buffer();
-            cmd->copy_image_to_buffer(*current.buffer, *scanout.image, 0, {0, 0, 0}, {width, height, 1}, 0, 0,
+            cmd->copy_image_to_buffer(**current.buffer, *scanout.image, 0, {0, 0, 0}, {width, height, 1}, 0, 0,
                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
             cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -631,11 +755,84 @@ namespace
 
             Readback &previous = readbacks[readbackIndex ^ 1u];
             readbackIndex ^= 1u;
-            if (ps2x::vblankRate() == 0u)
-                copyOut(current);
-            else if (previous.pending)
-                copyOut(previous);
-            // else no frame (the first one at this rate): the frontend keeps the one it shows.
+            if (ps2x::vblankRate() != 0u)
+            {
+                // No frame the first time at this rate: the frontend keeps the one it shows.
+                if (!previous.pending)
+                    return {};
+                previous.pending = false;
+                return readBack(previous);
+            }
+            current.pending = false;
+            if (deferred)
+            {
+                deferredReadback = int(submitted);
+                return {};
+            }
+            return readBack(current);
+        }
+
+        // A buffer of that size that nothing but readbackBuffers holds, or a new one.
+        std::shared_ptr<Vulkan::BufferHandle> freeReadbackBuffer(VkDeviceSize bytes)
+        {
+            std::shared_ptr<Vulkan::BufferHandle> found;
+            for (auto it = readbackBuffers.begin(); it != readbackBuffers.end();)
+            {
+                if (it->use_count() != 1)
+                    ++it;
+                else if (!found && (**it)->get_create_info().size == bytes)
+                    found = *it++;
+                else if ((**it)->get_create_info().size != bytes)
+                    it = readbackBuffers.erase(it); // of an earlier frame size
+                else
+                    ++it;
+            }
+            if (found)
+            {
+                // Pairs with the release of the last frame that held it: its reads come before the GPU writes.
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return found;
+            }
+            Vulkan::BufferCreateInfo info{};
+            info.domain = Vulkan::BufferDomain::CachedHost;
+            info.size = bytes;
+            info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            readbackBuffers.push_back(std::make_shared<Vulkan::BufferHandle>(vulkan.device.create_buffer(info)));
+            return readbackBuffers.back();
+        }
+
+        void deferReadbacks() override { deferred = true; }
+        int takeReadback() override { return std::exchange(deferredReadback, -1); }
+        // Without the lock: Present writes this readback again two presentations later only
+        // (GSDeferredReadback), and fence waits and host maps are thread-safe in Granite.
+        PresentationFrame finishReadback(int readback) override { return readBack(readbacks[readback]); }
+
+        // The frame refers to the readback buffer, alpha included: the window draws frames opaque
+        // and frame dumps set it. Granite keeps host memory mapped; mapping it for reading after
+        // the fence makes the GPU's writes visible (non-coherent memory).
+        PresentationFrame readBack(Readback &ready)
+        {
+            auto &device = vulkan.device;
+            ready.fence->wait();
+            PresentationFrame frame;
+            frame.width = ready.width;
+            frame.height = ready.height;
+            const size_t readyBytes = size_t(ready.width) * ready.height * 4;
+            const auto *mapped = static_cast<const uint8_t *>(device.map_host_buffer(**ready.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+            frame.view = std::shared_ptr<const uint8_t>(ready.buffer, mapped);
+            // BDR_FRAME_HASH=1 prints a hash of every frame read back: two builds' lists check a
+            // renderer change pixel for pixel (which frames a run presents varies, their pictures not).
+            static const bool hashFrames = std::getenv("BDR_FRAME_HASH") != nullptr;
+            if (hashFrames)
+            {
+                uint64_t hash = 1469598103934665603ull, word = 0;
+                for (size_t i = 0; i + 8 <= readyBytes; i += 8)
+                {
+                    std::memcpy(&word, mapped + i, 8);
+                    hash = (hash ^ word) * 1099511628211ull;
+                }
+                std::printf("[frame-hash] %ux%u %016llx\n", ready.width, ready.height, static_cast<unsigned long long>(hash));
+            }
             return frame;
         }
 
