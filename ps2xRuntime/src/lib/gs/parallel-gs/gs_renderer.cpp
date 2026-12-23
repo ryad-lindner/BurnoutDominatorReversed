@@ -11,6 +11,10 @@
 #include "shaders/slangmosh.hpp"
 #include "pgs_sample_circuit.spv.h"
 #include "pgs_triangle_setup.spv.h"
+#include "pgs_ubershader.spv.h"
+#include "pgs_sampler_feedback.spv.h"
+#include "pgs_binning.spv.h"
+#include "pgs_upload_ssaa.spv.h"
 #include "shaders/swizzle_utils.h"
 #include "thread_id.hpp"
 #include "gs_util.hpp"
@@ -31,6 +35,21 @@
 
 namespace ParallelGS
 {
+// [Burnout] Triangle setup also writes each primitive's bounding box, packed, to a buffer at this binding, and
+// binning's coarse loop reads it before the primitive's state and setup (tools/pgs_shader.py). Both programs get the
+// binding added to the layout of the program they replace.
+static constexpr unsigned BindingPrimitiveBoxes = 23;
+// [Burnout] Layers of a super-sampled texture one upload invocation writes (UPLOAD_LAYERS in tools/pgs_shader.py).
+static constexpr uint32_t UploadLayersPerInvocation = 5;
+
+static const Vulkan::ResourceLayout *with_primitive_boxes(Vulkan::Program *program, Vulkan::ResourceLayout &layout)
+{
+	layout = program->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	layout.sets[0].storage_buffer_mask |= 1u << BindingPrimitiveBoxes;
+	layout.sets[0].meta[BindingPrimitiveBoxes].array_size = 1;
+	return &layout;
+}
+
 // If we've seen a normal render pass, just flush right away.
 // Normal 3D games seem to be between 4k and 40k primitives per frame.
 static constexpr uint32_t MinimumPrimitivesForFlush = 4096;
@@ -542,6 +561,7 @@ void GSRenderer::init_vram(const GSOptions &options)
 	uint32_t num_pages_u32 = (num_pages + 31) / 32;
 	sync_vram_shadow_pages.resize(num_pages_u32);
 	vram_copy_write_pages.resize(num_pages_u32);
+	vram_copy_write_blocks.resize(num_pages);
 
 #if 0
 	info.size = sizeof(uint32_t);
@@ -936,8 +956,27 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
 	sample_quad[1] = device_->request_program(shaders.quad, shaders.sample_circuit[1]);
 	// [Burnout] The triangle setup that keeps the smoothed UI per sample (HUD smoothing, above).
 	weave_quad = device_->request_program(shaders.quad, shaders.weave);
+	Vulkan::ResourceLayout boxes_layout;
 	shaders.triangle_setup = device_->request_program(pgs_triangle_setup_spirv, sizeof(pgs_triangle_setup_spirv),
-		&shaders.triangle_setup->get_shader(Vulkan::ShaderStage::Compute)->get_layout());
+		with_primitive_boxes(shaders.triangle_setup, boxes_layout));
+	// [Burnout] The ubershader as glslangValidator compiles it (tools/pgs_shader.py), without the spirv-opt passes
+	// of upstream's shader bank: 12% faster shading on an AMD iGPU, 3 to 4% on an RTX 5090, same results. Before the
+	// pipeline precompile below, so it uses this program.
+	shaders.ubershader[0][0] = device_->request_program(pgs_ubershader_spirv, sizeof(pgs_ubershader_spirv),
+		&shaders.ubershader[0][0]->get_shader(Vulkan::ShaderStage::Compute)->get_layout());
+	// [Burnout] The texture analysis skips the atomic for blocks already marked (tools/pgs_shader.py): half its
+	// time on an AMD iGPU, same blocks.
+	shaders.sampler_feedback = device_->request_program(pgs_sampler_feedback_spirv, sizeof(pgs_sampler_feedback_spirv),
+		&shaders.sampler_feedback->get_shader(Vulkan::ShaderStage::Compute)->get_layout());
+	// [Burnout] Binning's coarse loop reads the packed boxes first (BindingPrimitiveBoxes): 40 to 50% less binning
+	// time on an AMD iGPU, same tile lists.
+	shaders.binning = device_->request_program(pgs_binning_spirv, sizeof(pgs_binning_spirv),
+		with_primitive_boxes(shaders.binning, boxes_layout));
+	// [Burnout] The super-sampled texture upload writes up to UploadLayersPerInvocation layers of a texel from one
+	// invocation instead of one workgroup a layer (tools/pgs_shader.py), so its dispatches have ceil(layers / 5)
+	// layers: 38% less upload time at 4 samples on an AMD iGPU, 4% less GPU time at 16 on an RTX 5090, same texels.
+	shaders.upload[1] = device_->request_program(pgs_upload_ssaa_spirv, sizeof(pgs_upload_ssaa_spirv),
+		&shaders.upload[1]->get_shader(Vulkan::ShaderStage::Compute)->get_layout());
 
 	flush_submit(0);
 	// Descriptor indexing is a hard requirement, but timeline semaphore could be elided if really needed.
@@ -1727,7 +1766,10 @@ void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureU
 	analysis = {};
 	analysis.flags = TextureAnalysis::ENABLED_BIT;
 	analysis.block_stride_layers = horiz_blocks;
-	analysis.block_stride_layers |= upload.image->get_create_info().layers << 16u;
+	// [Burnout] See UploadLayersPerInvocation.
+	uint32_t dispatch_layers = (upload.image->get_create_info().layers + UploadLayersPerInvocation - 1) /
+	                           UploadLayersPerInvocation;
+	analysis.block_stride_layers |= dispatch_layers << 16u;
 
 	VkDeviceSize indirect_workgroups_offset = allocate_device_scratch(sizeof(uvec4), fe_device_scratch, nullptr);
 	analysis.indirect_dispatch_va = fe_device_scratch.buffer->get_device_address() + indirect_workgroups_offset;
@@ -2083,6 +2125,14 @@ void GSRenderer::allocate_scratch_buffers(Vulkan::CommandBuffer &cmd, const Rend
 	binning_cmd->set_storage_buffer(0, BINDING_PRIMITIVE_SETUP,
 	                                *buffers.device_scratch.buffer, primitive_setup_offset, primitive_setup_size);
 
+	// [Burnout] The packed primitive boxes (BindingPrimitiveBoxes): two 32-bit words a primitive.
+	VkDeviceSize primitive_boxes_size = 2 * sizeof(uint32_t) * rp.num_primitives;
+	auto primitive_boxes_offset = allocate_device_scratch(primitive_boxes_size, buffers.device_scratch, nullptr);
+	triangle_setup_cmd->set_storage_buffer(0, BindingPrimitiveBoxes,
+	                                       *buffers.device_scratch.buffer, primitive_boxes_offset, primitive_boxes_size);
+	binning_cmd->set_storage_buffer(0, BindingPrimitiveBoxes,
+	                                *buffers.device_scratch.buffer, primitive_boxes_offset, primitive_boxes_size);
+
 	auto transformed_attributes_offset = allocate_device_scratch(transformed_attributes_size, buffers.device_scratch, nullptr);
 	cmd.set_storage_buffer(0, BINDING_TRANSFORMED_ATTRIBUTES,
 	                       *buffers.device_scratch.buffer, transformed_attributes_offset, transformed_attributes_size);
@@ -2133,7 +2183,10 @@ uint32_t GSRenderer::get_target_hierarchical_binning(
 	if (coarse_tiles_width <= 4 || coarse_tiles_height <= 4)
 		return 1;
 
-	uint32_t target_binning = num_primitives < 4096 ? 2 : 4;
+	// [Burnout] 4x4 coarse tiles a workgroup from 256 primitives on, not from 4096: every workgroup first tests
+	// each primitive against its whole area, so fewer, larger workgroups do fewer tests. Binning takes 10% less
+	// time on an AMD iGPU at 4 samples, 5% less on an RTX 5090, with the same tile lists.
+	uint32_t target_binning = 4;
 	uint32_t maximum_invocations = device->get_device_features().vk11_props.subgroupSize * target_binning * target_binning;
 
 	// Make sure that we can support the worst case size of the workgroup.
@@ -3221,6 +3274,9 @@ void GSRenderer::rt_copy_vram(CopyTask &task)
 			memcpy(alloc.host, task.host_data.data(), desc.host_data_size);
 	}
 	pending_copies.push_back({ desc, std::move(alloc) });
+	// [Burnout] Only host uploads skip the prepare pass.
+	if (desc.trxdir.desc.XDIR != HOST_TO_LOCAL)
+		vram_copy_needs_prepare = true;
 
 	if (desc.trxreg.desc.RRW + desc.trxpos.desc.DSAX > 2048 || desc.trxreg.desc.RRH + desc.trxpos.desc.DSAY > 2048)
 	{
@@ -3228,6 +3284,7 @@ void GSRenderer::rt_copy_vram(CopyTask &task)
 		// since the writes will be scattered all over the place.
 		for (auto &v : vram_copy_write_pages)
 			v = UINT32_MAX;
+		vram_copy_needs_prepare = true;
 	}
 	else
 	{
@@ -3238,6 +3295,10 @@ void GSRenderer::rt_copy_vram(CopyTask &task)
 				uint32_t effective_page = damage_rect.base_page + y * damage_rect.page_stride + x;
 				effective_page &= vram_size / PageSize - 1;
 				vram_copy_write_pages[effective_page / 32] |= 1u << (effective_page & 31);
+				// [Burnout] Copies that share a block may share a word: the prepare pass orders their writes.
+				if (vram_copy_write_blocks[effective_page] & damage_rect.block_mask)
+					vram_copy_needs_prepare = true;
+				vram_copy_write_blocks[effective_page] |= damage_rect.block_mask;
 			}
 		}
 	}
@@ -4078,7 +4139,8 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
 		if (upload.indirection.buffer)
 			cmd.dispatch_indirect(*upload.indirection.indirect, upload.indirection.indirect_offset);
 		else
-			cmd.dispatch((info.width + 7) / 8, (info.height + 7) / 8, img.get_create_info().layers);
+			cmd.dispatch((info.width + 7) / 8, (info.height + 7) / 8, // [Burnout] see UploadLayersPerInvocation
+			             (img.get_create_info().layers + UploadLayersPerInvocation - 1) / UploadLayersPerInvocation);
 
 		if (levels > 1)
 		{
@@ -4430,6 +4492,12 @@ void GSRenderer::flush_transfer()
 		defer([this, shadow_pages]() { rt_flush_transfer(*shadow_pages); });
 }
 
+// [Burnout] BDR_PGS_COPY_PREPARE=1 runs the copy prepare pass for every batch, as upstream does.
+static const bool bdr_copy_always_prepare = [] {
+	const char *value = getenv("BDR_PGS_COPY_PREPARE");
+	return value && *value && strcmp(value, "0") != 0;
+}();
+
 void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 {
 	if (pending_copies.empty())
@@ -4448,6 +4516,13 @@ void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 	            VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT);
 
+	// [Burnout] Only the prepare pass writes the copy hazard state, and the copy pass reads a word's list only
+	// when its hazard bit is set. A batch without the prepare pass, after a reset with none since, finds the
+	// counter and hazard bits still zero: it skips the fills (a 128 KiB one each batch).
+	bool run_prepare = vram_copy_needs_prepare || bdr_copy_always_prepare;
+	bool reset_state = run_prepare || !vram_copy_state_clean;
+	vram_copy_state_clean = !run_prepare;
+
 	// Prepare atomic buffer for a new linked list setup.
 	{
 		RangeMerger merger;
@@ -4457,10 +4532,13 @@ void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 		};
 
 		cmd.begin_region("reset-vram-copy-state");
-		// Reset atomic counter.
-		cmd.fill_buffer(*buffers.vram_copy_atomics, 0, 0, PGS_VALID_PAGE_COPY_WRITE_OFFSET);
-		// Reset hazard exist bitfield.
-		cmd.fill_buffer(*buffers.vram_copy_atomics, 0, PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size, vram_size / 32);
+		if (reset_state)
+		{
+			// Reset atomic counter.
+			cmd.fill_buffer(*buffers.vram_copy_atomics, 0, 0, PGS_VALID_PAGE_COPY_WRITE_OFFSET);
+			// Reset hazard exist bitfield.
+			cmd.fill_buffer(*buffers.vram_copy_atomics, 0, PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size, vram_size / 32);
+		}
 
 #if 0
 		// For safety reasons, make absolutely sure it's safe to traverse the linked list.
@@ -4471,9 +4549,13 @@ void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 
 		for (size_t i = 0, n = vram_copy_write_pages.size(); i < n; i++)
 		{
-			Util::for_each_bit(vram_copy_write_pages[i], [&](uint32_t bit) {
-				merger.push((i * 32 + bit) * PageSize, PageSize, flush_range);
-			});
+			// [Burnout] The list heads of the pages written: only a prepare pass reads them.
+			if (run_prepare)
+			{
+				Util::for_each_bit(vram_copy_write_pages[i], [&](uint32_t bit) {
+					merger.push((i * 32 + bit) * PageSize, PageSize, flush_range);
+				});
+			}
 			vram_copy_write_pages[i] = 0;
 		}
 
@@ -4580,13 +4662,19 @@ void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 
 	// Sort copies by pipeline key.
 
-	cmd.begin_region("prepare-copy");
-	for (uint32_t i = 0; i < num_dispatches; i++)
-		emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
-	cmd.end_region();
+	// [Burnout] The prepare pass links every word each copy writes, so that the copy pass lets the latest copy
+	// win where two copies write one word. When no two copies of the batch write one block, it marks no word
+	// and the copy pass, which reads the marks cleared above, writes the same: skip it.
+	if (run_prepare)
+	{
+		cmd.begin_region("prepare-copy");
+		for (uint32_t i = 0; i < num_dispatches; i++)
+			emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
+		cmd.end_region();
 
-	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+	}
 
 	cmd.begin_region("actual-copy");
 	for (uint32_t i = 0; i < num_dispatches; i++)
@@ -4601,6 +4689,8 @@ void GSRenderer::rt_flush_transfer(std::vector<uint32_t> &shadow_pages)
 	}
 
 	pending_copies.clear();
+	std::fill(vram_copy_write_blocks.begin(), vram_copy_write_blocks.end(), 0u);
+	vram_copy_needs_prepare = false;
 
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,

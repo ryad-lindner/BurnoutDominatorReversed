@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,14 @@ def archive(files: dict[str, str]) -> bytes:
 
 
 class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        # A launcher of its own: an empty work folder.
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        patch = mock.patch.object(launcher, "work_dir", lambda: Path(work.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_settings_are_read_in_file_order_with_their_comments(self):
         items = launcher.parse_settings(SETTINGS)
         self.assertEqual(items[0]["comment"], "Burnout Dominator Reversed settings.")
@@ -51,6 +60,19 @@ class LauncherTests(unittest.TestCase):
         text = launcher.apply_settings(SETTINGS, {"aspect": "16:9", "volume": "55"})
         self.assertEqual(text, SETTINGS.replace("aspect = 4:3", "aspect = 16:9").replace("volume = 20", "volume = 55"))
         self.assertEqual(launcher.apply_settings(SETTINGS, {}), SETTINGS)
+        # A setting newer than the file gets a line at its end.
+        self.assertEqual(launcher.apply_settings(SETTINGS, {"language": "french"}), SETTINGS + "language = french\n")
+
+    def test_a_setting_the_file_lacks_shows_with_its_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = Path(temp) / "settings.ini"
+            settings.write_text("aspect = 4:3\n", encoding="utf-8")
+            with mock.patch.object(launcher, "SETTINGS", settings):
+                app = launcher.Launcher("token")
+                self.assertIn({"key": "language", "value": "english"}, app.state()["settings"])
+                app.save_settings({"language": "german"})
+                self.assertEqual(settings.read_text(encoding="utf-8"), "aspect = 4:3\nlanguage = german\n")
+                self.assertIn({"key": "language", "value": "german"}, app.state()["settings"])
 
     def test_settings_saved_at_the_same_moment_are_all_kept(self):
         # The page saves each change with a request of its own, and the server answers requests in parallel.
@@ -247,6 +269,69 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual((folder / "started.txt").read_text(), str(folder))
             self.assertTrue((folder / "source" / "tools" / "launcher.py").is_file())
+
+    def test_the_launcher_keeps_its_own_choices_together_and_out_of_settings_ini(self):
+        app = launcher.Launcher("token")
+        with tempfile.TemporaryDirectory() as temp:
+            settings = Path(temp) / "settings.ini"
+            settings.write_text("aspect = 4:3\n", encoding="utf-8")
+            (app.local / "profiles" / "Second" / "saves").mkdir(parents=True)
+            with mock.patch.object(launcher, "SETTINGS", settings):
+                app.select("Second")
+                app.save_settings({"launcher_language": "Français", "discord": "true", "aspect": "16:9"})
+                self.assertEqual(settings.read_text(encoding="utf-8"), "aspect = 16:9\n")
+                self.assertEqual(json.loads((app.local / "launcher.json").read_text(encoding="utf-8")),
+                                 {"profile": "Second", "language": "fr", "discord": True})
+                state = app.state()
+            self.assertEqual(app.profile(), "Second")
+            self.assertEqual((state["language"], state["text"]["Play"]), ("fr", "Jouer"))
+            self.assertEqual(list(state["steps"])[0], "ISO trouvée")
+            self.assertEqual(state["table"]["columns"][1][-1]["rows"][0]["label"], "Langue du lanceur")
+            self.assertEqual(state["table"]["columns"][1][-1]["rows"][0]["select"],
+                             ["English", "Français", "Deutsch", "Español", "Italiano"])  # the game's languages
+            self.assertEqual(state["table"]["buttons"][4], ["cross", "✕ Croix", "accélérer, valider"])
+            self.assertEqual([item for item in state["settings"] if item.get("launcher")],
+                             [{"key": "launcher_language", "value": "Français", "launcher": True},
+                              {"key": "discord", "value": "true", "launcher": True}])
+            app.save_settings({"launcher_language": "English"})
+            self.assertEqual(app.saved(), {"profile": "Second", "language": "en", "discord": True})
+            self.assertEqual(app.command("play", {"profile": "nobody"}), {"error": "Unknown save profile."})
+
+    def test_the_launcher_speaks_english_until_the_player_chooses(self):
+        app = launcher.Launcher("token")
+        self.assertEqual(app.language(), "en")
+        self.assertEqual(app.command("play", {"profile": "nobody"})["error"], "Unknown save profile.")
+        app.remember(language="fr")
+        self.assertEqual(app.command("play", {"profile": "nobody"})["error"], "Profil de sauvegarde inconnu.")
+        app.remember(language="xx")  # a language a later version dropped
+        self.assertEqual(app.language(), "en")
+
+    def test_a_translation_falls_back_to_english_and_fills_in_what_changes(self):
+        words = {"Game": "Jeu", "{} is still running.": "{} en cours : attendez la fin.", "Deleting {}": "Suppression de {}",
+                 "Deleting {}, except the game in {}": "Suppression de {}, sauf le jeu dans {}"}
+        self.assertEqual(launcher.translate("Game", words), "Jeu")
+        self.assertEqual(launcher.translate("Not in the table.", words), "Not in the table.")
+        self.assertEqual(launcher.translate("", words), "")
+        self.assertEqual(launcher.translate("Game is still running.", words), "Jeu en cours : attendez la fin.")
+        self.assertEqual(launcher.translate("Deleting C:\\w\\build, except the game in C:\\w\\game", words),
+                         "Suppression de C:\\w\\build, sauf le jeu dans C:\\w\\game")
+        self.assertEqual(launcher.translate("Deleting C:\\$1", words), "Suppression de C:\\$1")
+
+    def test_every_translation_is_of_a_text_the_launcher_shows(self):
+        # The tables are keyed by the English text: a line whose English changed would stop translating unnoticed.
+        tools = ROOT / "tools"
+        sources = "".join(path.read_text(encoding="utf-8") for path in (
+            tools / "launcher.py", tools / "launcher.html", tools / "launcher" / "launcher.cpp", tools / "launcher_settings.json",
+            tools / "install.py"))
+        sources = re.sub(r'"\s*\n\s*f?"', "", sources).replace('\\"', '"').replace("\\\\", "\\")  # literals as the program sees them
+        table = json.loads((tools / "launcher_settings.json").read_text(encoding="utf-8"))  # options show capitalized
+        sources += "".join(option[:1].upper() + option[1:] + "\n" for column in table["columns"] for group in column
+                           for row in group["rows"] for option in row.get("choice", []) + row.get("select", []))
+        for code, language in launcher.LANGUAGES.items():
+            for english, translated in language["text"].items():
+                self.assertEqual(english.count("{}"), translated.count("{}"), f"{code}: {english}")
+                for piece in english.split("{}"):
+                    self.assertIn(piece, sources, f"{code}: {english}")
 
     def test_installation_steps_follow_the_files(self):
         with tempfile.TemporaryDirectory() as temp:
